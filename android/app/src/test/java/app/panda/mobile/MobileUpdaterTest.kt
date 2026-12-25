@@ -37,7 +37,7 @@ class MobileUpdaterTest {
         val sha = MobileUpdater.sha256Hex(payload)
         val valid = UpdateAsset(
             name = "Panda-Android-1.2.2.apk",
-            url = "https://github.com/7788dev/PandaTv/releases/download/v1.2.2/Panda-Android-1.2.2.apk",
+            url = "https://104.233.232.238:8443/apex-app/pandatv/android/releases/1.2.2/Panda-Android-1.2.2.apk",
             size = payload.size.toLong(),
             sha256 = sha,
         )
@@ -46,9 +46,7 @@ class MobileUpdaterTest {
         assertFalse(MobileUpdater.validateAsset(valid.copy(url = "https://evil.example.com/Panda-Android-1.2.2.apk")))
         assertFalse(MobileUpdater.validateAsset(valid.copy(size = 0L)))
         assertFalse(MobileUpdater.validateAsset(valid.copy(sha256 = "not-a-sha256")))
-        assertTrue(MobileUpdater.DEFAULT_PREFIXES.size >= 4)
-        assertEquals("", MobileUpdater.DEFAULT_PREFIXES.last())
-        assertTrue(MobileUpdater.DEFAULT_PREFIXES.dropLast(1).all { it.startsWith("https://") && it.endsWith("/") })
+        assertEquals(listOf(""), MobileUpdater.DEFAULT_PREFIXES)
     }
 
     @Test
@@ -57,7 +55,7 @@ class MobileUpdaterTest {
         val sha = MobileUpdater.sha256Hex(payload)
         val asset = UpdateAsset(
             name = "Panda-Android-1.2.2.apk",
-            url = "https://github.com/7788dev/PandaTv/releases/download/v1.2.2/Panda-Android-1.2.2.apk",
+            url = "https://104.233.232.238:8443/apex-app/pandatv/android/releases/1.2.2/Panda-Android-1.2.2.apk",
             size = payload.size.toLong(),
             sha256 = sha,
         )
@@ -83,7 +81,7 @@ class MobileUpdaterTest {
                     }
                     else -> UpdateStreamResponse(
                         statusCode = 200,
-                        finalUrl = "https://objects.githubusercontent.com/release/Panda-Android-1.2.2.apk",
+                        finalUrl = "https://104.233.232.238:8443/apex-app/pandatv/android/releases/1.2.2/Panda-Android-1.2.2.apk",
                         contentLength = payload.size.toLong(),
                         stream = ByteArrayInputStream(payload),
                         closer = {},
@@ -119,7 +117,7 @@ class MobileUpdaterTest {
         val sha = MobileUpdater.sha256Hex(payload)
         val asset = UpdateAsset(
             name = "Panda-Android-1.2.2.apk",
-            url = "https://github.com/7788dev/PandaTv/releases/download/v1.2.2/Panda-Android-1.2.2.apk",
+            url = "https://104.233.232.238:8443/apex-app/pandatv/android/releases/1.2.2/Panda-Android-1.2.2.apk",
             size = payload.size.toLong(),
             sha256 = sha,
         )
@@ -181,7 +179,7 @@ class MobileUpdaterTest {
             // Install before download returns 409 Conflict
             assertEquals(409, request(server.origin, "POST", "/__panda/update/install", "test-update-token").first)
 
-            val body = """{"name":"Panda-Android-1.2.2.apk","url":"https://github.com/7788dev/PandaTv/releases/download/v1.2.2/Panda-Android-1.2.2.apk","size":${payload.size},"sha256":"$sha"}"""
+            val body = """{"name":"Panda-Android-1.2.2.apk","url":"https://104.233.232.238:8443/apex-app/pandatv/android/releases/1.2.2/Panda-Android-1.2.2.apk","size":${payload.size},"sha256":"$sha"}"""
             val (dlCode, _) = request(server.origin, "POST", "/__panda/update/download", "test-update-token", body)
             assertEquals(200, dlCode)
 

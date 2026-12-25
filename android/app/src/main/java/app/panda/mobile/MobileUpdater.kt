@@ -325,18 +325,11 @@ class MobileUpdater(
         private const val MAX_APK_BYTES = 256L * 1024L * 1024L
         private const val PROGRESS_STEP_BYTES = 64L * 1024L
 
-        val DEFAULT_PREFIXES = listOf(
-            "https://gh-proxy.org/",
-            "https://hk.gh-proxy.com/",
-            "https://edgeone.gh-proxy.com/",
-            "https://ghfast.top/",
-            "https://gh-proxy.com/",
-            "",
-        )
+        val DEFAULT_PREFIXES = listOf("")
 
         private val APK_NAME_REGEX = Regex("^Panda-Android-(\\d{1,6}\\.\\d{1,6}\\.\\d{1,6})\\.apk$")
         private val ASSET_URL_REGEX = Regex(
-            "^https://github\\.com/7788dev/PandaTv/releases/download/[A-Za-z0-9][A-Za-z0-9._-]{0,127}/Panda-Android-\\d{1,6}\\.\\d{1,6}\\.\\d{1,6}\\.apk$",
+            "^https://104\\.233\\.232\\.238:8443/apex-app/pandatv/android/releases/\\d{1,6}\\.\\d{1,6}\\.\\d{1,6}/Panda-Android-\\d{1,6}\\.\\d{1,6}\\.\\d{1,6}\\.apk$",
         )
         private val SHA256_REGEX = Regex("^[0-9a-f]{64}$")
 

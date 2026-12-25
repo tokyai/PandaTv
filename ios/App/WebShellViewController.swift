@@ -122,8 +122,7 @@ final class WebShellViewController: UIViewController, WKNavigationDelegate, WKUI
     case "open-url":
       if let raw = event.payload["url"] as? String,
          let url = URL(string: raw),
-         let scheme = url.scheme?.lowercased(),
-         scheme == "https" || scheme == "http"
+         isAllowedExternalURL(url)
       {
         UIApplication.shared.open(url, options: [:], completionHandler: nil)
       }
@@ -133,6 +132,21 @@ final class WebShellViewController: UIViewController, WKNavigationDelegate, WKUI
     }
   }
 
+  private func isAllowedExternalURL(_ url: URL) -> Bool {
+    guard let scheme = url.scheme?.lowercased() else { return false }
+    if scheme == "https" || scheme == "http" { return true }
+    guard scheme == "itms-services",
+          let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+          let manifestValue = components.queryItems?.first(where: { $0.name == "url" })?.value,
+          let manifestURL = URL(string: manifestValue)
+    else { return false }
+    return components.queryItems?.first(where: { $0.name == "action" })?.value == "download-manifest"
+      && manifestURL.scheme == "https"
+      && manifestURL.host == "104.233.232.238"
+      && manifestURL.port == 8443
+      && manifestURL.path.hasPrefix("/apex-app/pandatv/ios/releases/")
+      && manifestURL.path.hasSuffix("/manifest.plist")
+  }
   func setFullscreen(_ enabled: Bool) {
     guard isFullscreen != enabled else { return }
     isFullscreen = enabled

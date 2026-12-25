@@ -373,6 +373,14 @@ function AppContent() {
   }, [])
   const platform = window.panda?.app.platform ?? 'win32'
   const mobile = isMobilePlatform(platform)
+  useEffect(() => {
+    if (platform !== 'android' && platform !== 'ios' && platform !== 'ipados') return
+    let active = true
+    void window.panda.app.checkUpdate().then(result => {
+      if (active && result.status === 'available') notify(fmt(extra.updateAvailable, { v: result.version }))
+    }).catch(() => {})
+    return () => { active = false }
+  }, [platform, notify])
   const formFactor = useDeviceLayout(platform)
   const isPhone = formFactor === 'phone'
   const playing = route.path.match(/^\/play\/([^/]+)(?:\/(\d+))?$/)

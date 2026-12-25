@@ -678,7 +678,6 @@ export class PlaybackService {
         else this.behind.delete(this.behindKey(item.id, attempt.source.key))
         const value = worth(reached.shown)
         if (isDrpy(attempt.source) && reached.playback.format === 'mp4') return win(attempt, reached.playback)
-        if (value >= enough && margin !== undefined && margin >= PLAYBACK_HEADROOM) return win(attempt, reached.playback)
         live.delete(attempt)
         held.push({ attempt, playback: reached.playback, score: { picture: value, margin } })
         if (!settling) { settling = true; later(settle, this.options.betterPictureMs ?? BETTER_PICTURE_MS) }

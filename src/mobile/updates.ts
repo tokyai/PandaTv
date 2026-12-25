@@ -2,34 +2,28 @@ import { extra } from '../copy.extra'
 import type { AppNotice, MobilePlatform, UpdateDownloadProgress, UpdateResult } from '../shared/api'
 import { getNativeConfigSync, nativeAction, proxyFetch, type NativeHostConfig, type ProxyFetchOptions, type ProxyFetchResult } from './native-bridge'
 
-export const RELEASES_PAGE = 'https://github.com/7788dev/PandaTv/releases/latest'
-const REPOSITORY = 'https://github.com/7788dev/PandaTv'
-const RELEASES_API = 'https://api.github.com/repos/7788dev/PandaTv/releases'
-const RELEASES_API_ORIGIN = 'https://api.github.com'
-const PAGE_SIZE = 30
-const MAX_PAGES = 5
-const RELEASE_TAG = /^[a-z0-9][a-z0-9._-]{0,127}$/i
+export const UPDATE_ROOT = 'https://104.233.232.238:8443/apex-app/pandatv/'
 const ANDROID_APK = /^Panda-Android-(\d{1,6}\.\d{1,6}\.\d{1,6})\.apk$/
-const IOS_IPA = /^Panda-iOS-(\d{1,6}\.\d{1,6}\.\d{1,6})-unsigned\.ipa$/
-const ASSET_DIGEST = /^sha256:([0-9a-f]{64})$/
+const IOS_IPA = /^Panda-iOS-(\d{1,6}\.\d{1,6}\.\d{1,6})(?:-unsigned)?\.ipa$/
+const ASSET_DIGEST = /^[0-9a-f]{64}$/
 const POLL_INTERVAL_MS = 150
 const MAX_DOWNLOAD_POLL_MS = 10 * 60 * 1000
 const MAX_POLL_ERRORS = 5
+const MAX_ASSET_BYTES = 512 * 1024 * 1024
 
-interface GitHubReleaseAsset {
+interface UpdateManifestFile {
   name?: string
-  state?: string
   size?: number
-  digest?: string | null
-  browser_download_url?: string
+  sha256?: string
+  installManifest?: string
 }
 
-interface GitHubRelease {
-  tag_name?: string
-  draft?: boolean
-  prerelease?: boolean
-  html_url?: string
-  assets?: GitHubReleaseAsset[]
+interface UpdateManifest {
+  version?: string
+  platform?: string
+  bundleId?: string
+  notes?: string
+  files?: Record<string, UpdateManifestFile>
 }
 
 export interface MobileUpdateAsset {
@@ -80,46 +74,27 @@ export function matchMobileAssetVersion(name: string, platform: MobilePlatform):
   return name.match(pattern)?.[1]
 }
 
-function isReleaseTag(tag: string | undefined): tag is string {
-  return typeof tag === 'string' && RELEASE_TAG.test(tag)
+function selectedPlatform(platform: MobilePlatform): 'android' | 'ios' {
+  return platform === 'android' ? 'android' : 'ios'
 }
 
-function releasePageUrl(release: GitHubRelease, tag: string): string {
-  const prefix = `${REPOSITORY}/releases/tag/`
-  if (typeof release.html_url === 'string' && release.html_url.startsWith(prefix)) {
-    return release.html_url
-  }
-  return `${prefix}${encodeURIComponent(tag)}`
-}
-
-function selectHighestAsset(releases: readonly GitHubRelease[], platform: MobilePlatform, current?: MobileUpdateAsset): MobileUpdateAsset | undefined {
-  let best = current
-  for (const release of releases) {
-    if (release.draft !== false || release.prerelease !== false) continue
-    if (!isReleaseTag(release.tag_name)) continue
-    const tag = release.tag_name
-    const assets = Array.isArray(release.assets) ? release.assets : []
-    for (const asset of assets) {
-      if (asset.state !== 'uploaded') continue
-      if (typeof asset.name !== 'string') continue
-      if (typeof asset.size !== 'number' || !Number.isSafeInteger(asset.size) || asset.size <= 0) continue
-      const version = matchMobileAssetVersion(asset.name, platform)
-      if (!version) continue
-      const expectedUrl = `${REPOSITORY}/releases/download/${tag}/${asset.name}`
-      if (asset.browser_download_url !== expectedUrl) continue
-      const sha256 = typeof asset.digest === 'string' ? asset.digest.match(ASSET_DIGEST)?.[1] : undefined
-      if (best && compareVersions(version, best.version) <= 0) continue
-      best = {
-        version,
-        name: asset.name,
-        url: expectedUrl,
-        size: asset.size,
-        sha256,
-        releaseUrl: releasePageUrl(release, tag),
-      }
-    }
-  }
-  return best
+function parseManifestAsset(data: UpdateManifest, platform: MobilePlatform): MobileUpdateAsset | undefined {
+  const target = selectedPlatform(platform)
+  const bundleId = target === 'android' ? 'app.panda.mobile' : 'app.panda.ios'
+  if (data.platform !== target || data.bundleId !== bundleId || typeof data.version !== 'string' ||
+      !/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(data.version)) return undefined
+  if (typeof data.notes !== 'string' || !data.notes.trim()) return undefined
+  const file = data.files?.[target]
+  if (!file || typeof file.name !== 'string' || matchMobileAssetVersion(file.name, platform) !== data.version ||
+      !Number.isSafeInteger(file.size) || (file.size ?? 0) < 1 || (file.size ?? 0) > MAX_ASSET_BYTES ||
+      typeof file.sha256 !== 'string' || !ASSET_DIGEST.test(file.sha256)) return undefined
+  const directory = target === 'android' ? 'android' : 'ios'
+  const packageUrl = UPDATE_ROOT + directory + '/releases/' + data.version + '/' + file.name
+  const url = target === 'ios' && file.installManifest === 'manifest.plist'
+    ? 'itms-services://?action=download-manifest&url=' + encodeURIComponent(UPDATE_ROOT + 'ios/releases/' + data.version + '/manifest.plist')
+    : packageUrl
+  return { version: data.version, name: file.name, url, size: file.size!, sha256: file.sha256,
+    releaseUrl: UPDATE_ROOT + directory + '/' }
 }
 
 const defaultSleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
@@ -135,38 +110,17 @@ export function createMobileUpdater(deps: MobileUpdaterDeps = {}): MobileUpdater
   let pendingAsset: MobileUpdateAsset | undefined
   let latestReleaseUrl: string | undefined
 
-  const fetchReleasesPage = async (page: number, version: string): Promise<GitHubRelease[]> => {
-    const url = `${RELEASES_API}?per_page=${PAGE_SIZE}&page=${page}`
-    const headers = {
-      Accept: 'application/vnd.github+json',
-      'User-Agent': `PandaMobile/${version}`,
-    }
-    let lastError: unknown
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const res = await fetchUpstream(url, { headers, timeoutMs: 8500 })
-        if (res.status < 200 || res.status >= 300) throw new Error(`HTTP ${res.status}`)
-        if (new URL(res.url).origin !== RELEASES_API_ORIGIN) throw new Error('Unexpected release API origin')
-        const parsed = JSON.parse(res.text) as unknown
-        if (!Array.isArray(parsed)) throw new Error('Invalid release payload')
-        return parsed as GitHubRelease[]
-      } catch (err) {
-        lastError = err
-        if (attempt === 0) await sleep(300)
-      }
-    }
-    throw lastError instanceof Error ? lastError : new Error(extra.updateFailed)
-  }
-
   const checkUpdate = async (): Promise<UpdateResult> => {
     const cfg = getConfig()
+    const target = selectedPlatform(cfg.platform)
+    const manifestUrl = UPDATE_ROOT + target + '/latest.json'
     let latest: MobileUpdateAsset | undefined
     try {
-      for (let page = 1; page <= MAX_PAGES; page++) {
-        const releases = await fetchReleasesPage(page, cfg.version)
-        latest = selectHighestAsset(releases, cfg.platform, latest)
-        if (releases.length < PAGE_SIZE) break
+      const response = await fetchUpstream(manifestUrl, { timeoutMs: 8500 })
+      if (response.status < 200 || response.status >= 300 || response.url !== manifestUrl) {
+        throw new Error('Update manifest request failed')
       }
+      latest = parseManifestAsset(JSON.parse(response.text) as UpdateManifest, cfg.platform)
     } catch {
       throw new Error(extra.updateFailed)
     }
@@ -180,8 +134,7 @@ export function createMobileUpdater(deps: MobileUpdaterDeps = {}): MobileUpdater
     latestReleaseUrl = latest.releaseUrl
     if (compareVersions(latest.version, cfg.version) > 0) {
       pendingAsset = latest
-      const canDownload = cfg.platform === 'android' ? Boolean(latest.sha256) : true
-      return { status: 'available', version: latest.version, canOpenReleases: true, canDownload }
+      return { status: 'available', version: latest.version, canOpenReleases: true, canDownload: true }
     }
 
     pendingAsset = undefined
@@ -300,7 +253,7 @@ export function createMobileUpdater(deps: MobileUpdaterDeps = {}): MobileUpdater
   }
 
   const openReleases = async (): Promise<void> => {
-    await openUrl(latestReleaseUrl ?? RELEASES_PAGE)
+    await openUrl(latestReleaseUrl ?? (UPDATE_ROOT + selectedPlatform(getConfig().platform) + "/"))
   }
 
   return { checkUpdate, downloadUpdate, installUpdate, openReleases }

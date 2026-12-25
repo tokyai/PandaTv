@@ -577,6 +577,25 @@ describe('source admission and selection ownership', () => {
     expect(requested).toEqual(['https://a.media.example.org/audio.m3u8'])
   })
 
+  it('waits for the startup race and picks the source with the best measured delivery speed', async () => {
+    catalogue(movie, 'm3u8')
+    const original = transport.getText.getMockImplementation()!
+    transport.getText.mockImplementation(async (raw: string | URL) => {
+      const url = new URL(raw)
+      if (url.hostname.includes('.catalog.')) return original(raw)
+      const seconds = 6
+      return { url, text: `#EXTM3U\n#EXT-X-TARGETDURATION:${seconds}\n#EXTINF:${seconds},\nfirst.ts\n#EXT-X-ENDLIST\n` }
+    })
+    transport.openPublic.mockImplementation(async (raw: URL) => {
+      await delay(raw.hostname.startsWith('a.') ? 20 : 5)
+      return response(raw.href, Buffer.alloc(1880, 0x47), 'video/mp2t')
+    })
+    const client = await service(['a', 'b'])
+    await expect(client.resolve(movie, 1)).resolves.toMatchObject({ sourceKey: 'b' })
+    expect(transport.openPublic.mock.calls.map(([raw]) => new URL(raw).hostname)).toEqual(expect.arrayContaining([
+      'a.media.example.org', 'b.media.example.org',
+    ]))
+  })
   it('probes the declared HLS byte range without storing a partial response as a whole segment', async () => {
     catalogue(movie, 'm3u8')
     const original = transport.getText.getMockImplementation()!
