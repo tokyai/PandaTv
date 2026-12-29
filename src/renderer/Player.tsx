@@ -34,6 +34,9 @@ import { beginPlaybackMetric, recordPlaybackMetric } from '../shared/playback-me
 import { createVideoSampler, manualSwitchOffset, scorePlaybackOffsets, waitForSeek } from './playback-alignment'
 import { isAppleMobile, isMobilePlatform } from './device'
 import { checkAbort } from './abort'
+import { PlayerTools } from './PlayerTools'
+import { usePlaybackSession } from './PlaybackSession'
+import { sameEpisode } from '../shared/user-state'
 
 /** A source that has shown nothing this long after it was chosen is replaced. */
 const START_MS = 15_000
@@ -56,6 +59,22 @@ const FINAL_ANSWERS: string[] = [extra.sourceUnavailable, extra.drpyAccessDenied
 const finalAnswer = (error: unknown) => error instanceof Error && FINAL_ANSWERS.includes(error.message)
 /** The next episode is prepared when this little of the current one is left. */
 const PREPARE_NEXT_SECONDS = 90
+function chapterKeys(id: string, source?: Playback) {
+  const line = source?.lineKey || source?.sourceKey
+  const seriesKey = id + ':all'
+  if (!line) return { chapterKey: seriesKey, seriesKey }
+  const encoded = encodeURIComponent(line).replace(/[!'()*~]/g, c => '%' + c.charCodeAt(0).toString(16))
+  return { chapterKey: encoded.length <= 378 ? id + ':line-' + encoded : seriesKey, seriesKey }
+}
+
+function shouldPrepareNext(video: HTMLVideoElement, settings: Settings, cancelled: boolean) {
+  if (!settings.autoNext || cancelled || video.paused || video.seeking || !video.duration) return false
+  if (video.duration - video.currentTime > PREPARE_NEXT_SECONDS) return false
+  const connection = (navigator as Navigator & { connection?: { saveData?: boolean; type?: string } }).connection
+  if (connection?.saveData || (connection?.type === 'cellular' && !settings.mobilePreload)) return false
+  const buffer = playbackBuffer(video.buffered, video.currentTime, video.duration)
+  return buffer.bufferedToEnd || buffer.ahead >= 10 * video.playbackRate
+}
 const clamp = (value: number, min = 0, max = 1) => Math.min(max, Math.max(min, value))
 type ClockState = { position: number; duration: number; buffered: { start: number; end: number }[] }
 
@@ -298,7 +317,9 @@ function PlayerMedia({
   const panel = useRef<HTMLDivElement>(null)
   const panelClose = useRef<HTMLButtonElement>(null)
   const hls = useRef<Hls | null>(null)
-  const initialHistory = useRef(state.history.find(entry => entry.id === item.id))
+  const identity = { id: item.id, episode, episodeKey }
+  const initialHistory = useRef(state.history.find(entry => sameEpisode(entry, identity))
+    ?? state.episodeHistory?.find(entry => sameEpisode(entry, identity)))
   // Requested playhead on the last presented source's timeline during a handoff.
   const retryPosition = useRef<number | null>(null)
   const prepared = useRef<number | undefined>(undefined)
@@ -391,6 +412,15 @@ function PlayerMedia({
     const timer = setTimeout(() => { setAskedAgain(request.revision); setResolveTries(value => value + 1); setRequest(value => ({ ...value, userRetry: false, retryFailure: undefined, revision: value.revision + 1 })) }, RESOLVE_AGAIN_MS)
     return () => clearTimeout(timer)
   }, [resolvingAgain, playback.error, request.revision, retryingRequest])
+  const session = usePlaybackSession()
+  const { sleep, setSleep } = session
+  const stopAtEnd = Boolean(sleep && 'episodes' in sleep && sleep.episodes === 1)
+  const suppressNext = stopAtEnd || Boolean(state.settings.loopEpisode)
+  const [ignoreChapters, setIgnoreChapters] = useState(false)
+  const keys = chapterKeys(item.id, currentMedia)
+  const preset = state.chapterPresets?.[keys.chapterKey] ?? state.chapterPresets?.[keys.seriesKey]
+  const [brightness, setBrightness] = useState<number>()
+  const [toolsOpen, setToolsOpen] = useState(false)
   const [paused, setPaused] = useState(false)
   const [waiting, setWaiting] = useState(true)
   const [ready, setReady] = useState(false)
@@ -426,12 +456,12 @@ function PlayerMedia({
   const error = resolvingAgain || bridgingActiveLine || (manualFailed && sourceHealthy.current) ? null : switchError ?? playback.error
   const busy = (!bridgingActiveLine && playback.loading) || waiting || (resolvingAgain && !bridgingActiveLine)
   const reconnecting = request.retry && !request.userRetry && handoffPending.current
-  const hideControls = locked || (idle && !error && (!busy || reconnecting) && !casting)
+  const hideControls = locked || toolsOpen || (idle && !error && (!busy || reconnecting) && !casting)
   // The native window and the controls change size in separate frames. Resume
   // the timeline at the actual media position once the new layout is ready.
   // While a finger owns the preview the live clock must not overwrite it.
   const suspendTimeline = hideControls || panelOpen || (mobile && (fullscreen !== fullscreenView || dragPosition !== null))
-  const snapshot = { item, episode, settings: state.settings, panelOpen, danmuOpen, dragPosition, error, cancelled, volume, muted, hasAlternative, fullscreen, locked, casting, suspendTimeline, time }
+  const snapshot = { sleep, suppressNext, ignoreChapters, preset, item, episode, settings: state.settings, panelOpen, danmuOpen, dragPosition, error, cancelled, volume, muted, hasAlternative, fullscreen, locked, casting, suspendTimeline, time }
   const latest = useRef(snapshot)
   latest.current = snapshot
   const [danmuLocal, setDanmuLocal] = useState<LocalDanmuSettings>(() => localDanmuFrom(state.settings))
@@ -553,10 +583,32 @@ function PlayerMedia({
   }), [danmuOpacity, danmuFontSize, danmuArea, danmuSpeed, danmuColorMode, danmuBlockWords])
   const blockedDanmuCount = useMemo(() => countBlockedDanmu(danmuData?.comments ?? [], danmuBlockWords), [danmuData?.comments, danmuBlockWords])
   const episodeTitle = (item.danmuTitles ?? item.episodeTitles)?.[episode - 1]?.trim().slice(0, 120) || undefined
-  const end = endPosition(currentMedia ?? {}, time.duration, state.settings)
-  const upNext = !casting && time.duration > 0 ? upNextSeconds(time.position, end, { hasNext, autoNext: state.settings.autoNext, cancelled }) : null
+  const chapters = (source: Partial<Playback>, duration: number) => {
+    const { preset, ignoreChapters } = latest.current
+    if (ignoreChapters) return {}
+    if (!preset || preset.intro + preset.outro >= duration) return source
+    return { intro: preset.intro ? { start: 0, end: preset.intro } : source.intro,
+      outro: preset.outro ? duration - preset.outro : source.outro }
+  }
+  const marks = chapters(currentMedia ?? {}, time.duration)
+  const end = endPosition(marks, time.duration, state.settings)
+  const upNext = !casting && !suppressNext && time.duration > 0 ? upNextSeconds(time.position, end, { hasNext, autoNext: state.settings.autoNext, cancelled }) : null
   const choices = levels.length > 1 ? QUALITIES.filter(q => levels.some(level => level.quality === q)) : currentMedia?.qualities ?? []
   const level = muted ? 0 : volume
+  const bar = state.settings.statusBar ?? 'controls'
+  const showStatus = bar === 'visible' || bar === 'top' || (bar === 'controls' && !hideControls)
+  const playingHere = ready && !paused && !busy && !error && !casting
+  const automaticPip = state.settings.pipMode === 'auto' && playingHere
+  useEffect(() => {
+    if (!mobile) return
+    const presentation = { playing: playingHere, status: showStatus, navigation: bar === 'visible',
+      autoPip: automaticPip, brightness: brightness ?? -1 }
+    void window.panda.window.setPresentation?.(presentation).catch(error => notify(errorText(error)))
+  }, [mobile, playingHere, showStatus, bar, automaticPip, brightness, notify])
+  useEffect(() => () => {
+    void window.panda.window.setPresentation?.({ playing: false, status: false, navigation: false, autoPip: false, brightness: -1 })
+      .catch(error => notify(errorText(error)))
+  }, [notify])
 
   const wake = () => {
     clearTimeout(idleTimer.current)
@@ -587,6 +639,7 @@ function PlayerMedia({
   const save = async (v = video.current, positionOverride?: number) => {
     if (!v || !started.current) return
     const current = latest.current
+    if (current.settings.privateMode) return
     const position = dlnaPosition.current ?? positionOverride ?? v.currentTime
     if (!v.paused || v.ended) observeProgress(position)
     const observed = observedProgress.current
@@ -596,11 +649,18 @@ function PlayerMedia({
     if (episodeKey && entry.episode === current.episode) entry.episodeKey = episodeKey
     entry.catalogue = catalogueHint(item)
     savingAt.current = performance.now()
-    try { await dispatch({ type: 'history:record', entry }) }
+    const watched = current.item.episodes ? playbackHistory(item.id, current.episode, position, v.duration, false, observed.at, current.item.episodeKeys) : null
+    if (watched && episodeKey) watched.episodeKey = episodeKey
+    try {
+      const saved = await dispatch({ type: 'history:record', entry, watched: watched ?? undefined })
+      return saved.history.find(row => row.id === entry.id)?.at === entry.at
+    }
     catch (error) { if (mounted.current) notify(errorText(error)) }
   }
   const saveVolume = async () => {
     clearTimeout(volumeTimer.current)
+    const current = latest.current
+    if (current.settings.volume === current.volume && current.settings.muted === current.muted) return
     try { await dispatch({ type: 'settings', patch: { volume: latest.current.volume, muted: latest.current.muted } }) }
     catch (error) { notify(errorText(error)) }
   }
@@ -661,7 +721,10 @@ function PlayerMedia({
       wake()
       return
     }
-    if (v.ended) seekTo(0)
+    if (v.ended) {
+      setCancelled(false)
+      seekTo(0)
+    }
     if (v.paused) {
       playRequested.current = true
       const fail = failCurrent.current
@@ -691,6 +754,15 @@ function PlayerMedia({
     setCasting(false)
     seekTo(position)
     void save(video.current, position)
+  }
+  const handoffPlayback = async () => {
+    if (!window.panda.syncHistory || !video.current || !started.current) return
+    if (!video.current.paused) play()
+    try {
+        if (!await save()) return notify('未能保存当前进度，已停止接力')
+      const result = await window.panda.syncHistory()
+      notify(result.synced ? '进度已发送，请在配对设备的观看历史中继续' : '未找到配对设备，请检查两端设置')
+    } catch { notify(extra.historyError) }
   }
   const advanceEpisode = (manual: boolean) => {
     if (dlnaActive.current || dlnaConnecting.current) return
@@ -840,14 +912,74 @@ function PlayerMedia({
     void window.panda.window.fullscreen(false).catch(error => notify(errorText(error)))
     back(embedded ? '/' : '/detail/' + item.id)
   }
+  const webkit = video.current as (HTMLVideoElement & {
+    webkitSupportsPresentationMode?(mode: string): boolean
+    webkitSetPresentationMode?(mode: string): void
+    webkitPresentationMode?: string
+  }) | null
+  const canPip = !casting && state.settings.pipMode !== 'off' && (window.panda.window.enterPip ||
+    document.pictureInPictureEnabled || webkit?.webkitSupportsPresentationMode?.('picture-in-picture'))
   const pip = async () => {
+    if (!ready || !canPip || dlnaConnecting.current) return
     try {
-      if (document.pictureInPictureElement) await document.exitPictureInPicture()
-      else if (video.current && ready) await video.current.requestPictureInPicture()
+      if (window.panda.window.enterPip) await window.panda.window.enterPip()
+      else if (document.pictureInPictureElement) await document.exitPictureInPicture()
+      else if (video.current && document.pictureInPictureEnabled) await video.current.requestPictureInPicture()
+      else webkit?.webkitSetPresentationMode?.(webkit.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture')
     } catch { notify(extra.unavailable) }
   }
   const controls = useRef({ save, saveVolume, play, seekTo, mute, next, leave, toggleFullscreen, toggleDanmu, setVolume, wake })
   controls.current = { save, saveVolume, play, seekTo, mute, next, leave, toggleFullscreen, toggleDanmu, setVolume, wake }
+
+  useEffect(() => {
+    if (!sleep || !('until' in sleep) || casting) return
+    const remaining = sleep.until - Date.now()
+    const remind = setTimeout(() => {
+      notify('将在 30 秒内停止播放', { label: '延长 15 分钟', onClick: () => setSleep({ until: sleep.until + 900000 }) })
+    }, Math.max(0, remaining - 30000))
+    const stop = setTimeout(() => {
+      playRequested.current = false
+      startupWatch.current?.setEnabled(false)
+      video.current?.pause()
+      setPaused(true)
+      void controls.current.save()
+      setSleep()
+      notify('定时播放已结束')
+    }, Math.max(0, remaining))
+    return () => { clearTimeout(remind); clearTimeout(stop) }
+  }, [sleep, casting, notify, setSleep])
+
+  useEffect(() => {
+    const media = navigator.mediaSession
+    if (!media || casting) return
+    const actions: MediaSessionAction[] = []
+    const bind = (action: MediaSessionAction, run: () => void) => {
+      try { media.setActionHandler(action, run); actions.push(action) }
+      catch { /* 不同 WebView 支持的媒体键不同。 */ }
+    }
+    bind('play', () => { if (video.current?.paused) controls.current.play() })
+    bind('pause', () => { if (!video.current?.paused) controls.current.play() })
+    if (hasNext) bind('nexttrack', () => controls.current.next())
+    // Chromium 的自动画中画动作比当前 lib.dom 的类型定义更新，旧 WebView 会拒绝注册。
+    if (automaticPip && !window.panda.window.enterPip) bind('enterpictureinpicture' as MediaSessionAction, () => void pip())
+    return () => { for (const action of actions) media.setActionHandler(action, null) }
+  }, [casting, hasNext, automaticPip])
+
+  useEffect(() => {
+    if (!mobile || state.settings.backgroundAudio || casting) return
+    let timer: ReturnType<typeof setTimeout>
+    const hide = () => {
+      clearTimeout(timer)
+      if (document.hidden) timer = setTimeout(() => {
+        if (!document.hidden || document.pictureInPictureElement || document.documentElement.hasAttribute('data-system-pip')) return
+        if (webkit?.webkitPresentationMode === 'picture-in-picture') return
+        playRequested.current = false
+        video.current?.pause()
+      }, 500)
+    }
+    document.addEventListener('visibilitychange', hide)
+    return () => { clearTimeout(timer); document.removeEventListener('visibilitychange', hide) }
+  }, [mobile, state.settings.backgroundAudio, casting, ready])
 
   useEffect(() => {
     if (!playback.error || resolvingAgain) return
@@ -881,7 +1013,8 @@ function PlayerMedia({
         }
         return
       }
-      if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || latest.current.panelOpen || document.querySelector('.menu[data-open], .cast-dialog, .episode-sheet, .line-sheet')) return
+      if (playerRoot?.closest('.watch-float')) return
+      if (document.querySelector('.play-tools') || event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || latest.current.panelOpen || document.querySelector('.menu[data-open], .cast-dialog, .episode-sheet, .line-sheet')) return
       const target = event.target as HTMLElement
       if (event.key !== 'Escape' && target.closest('.danmu-pop')) return
       const onSlider = Boolean(target.closest('.slider'))
@@ -939,6 +1072,7 @@ function PlayerMedia({
   useBackHandler(fullscreen && !mobileWatch, () => {
     void window.panda.window.fullscreen(false).catch(error => notify(errorText(error)))
   })
+  useBackHandler(toolsOpen, () => { setToolsOpen(false); wake() })
   useBackHandler(danmuOpen, () => setDanmuOpen(false))
   useBackHandler(panelOpen, () => setPanelOpen(false))
 
@@ -1117,7 +1251,10 @@ function PlayerMedia({
       }
       if (sourceHealthy.current) { captureFrame(v); keepPosition() }
       const position = retryPosition.current
-      const startAt = position === null ? resumePosition(initialHistory.current, episode, episodeKey) || startPosition(source, latest.current.settings)
+      const savedKeys = chapterKeys(item.id, source)
+      const savedMarks = state.chapterPresets?.[savedKeys.chapterKey] ?? state.chapterPresets?.[savedKeys.seriesKey]
+      const initialSkip = savedMarks?.intro ? 0 : startPosition(source, latest.current.settings)
+      const startAt = position === null ? resumePosition(initialHistory.current, episode, episodeKey) || initialSkip
         : Math.max(0, position + offset)
       retryPosition.current ??= startAt
       detachMedia.current?.()
@@ -1243,6 +1380,24 @@ function PlayerMedia({
       const advance = () => {
         if (dlnaActive.current || dlnaConnecting.current) return
         const current = latest.current
+        const plan = current.sleep
+        if (plan && 'episodes' in plan) {
+          if (plan.episodes <= 1) {
+            setSleep()
+            playRequested.current = false
+            v.pause()
+            void save()
+            notify('定时播放已结束')
+            return
+          }
+          setSleep({ episodes: plan.episodes - 1 })
+        }
+        if (current.settings.loopEpisode) {
+          setCancelled(false)
+          seekTo(0)
+          void v.play().catch(() => setPaused(true))
+          return
+        }
         if (current.settings.autoNext && !current.cancelled) advanceEpisode(false)
         else v.pause()
         void save()
@@ -1381,29 +1536,38 @@ function PlayerMedia({
           v.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && v.currentTime > waitingAt + 0.05) finishBuffering()
         const current = latest.current
         const following = nextEpisode(current.item, current.episode)
+        const marks = chapters(source, v.duration)
         // Preloading can cover an entire short episode. Only render an idle mobile
         // player when a visible cue changes, independently of that preload window.
         if (!mobile) refresh()
         else if (!current.locked) {
           const previous = current.time.position
           const position = v.currentTime
-          const end = endPosition(source, v.duration, current.settings)
+          const end = endPosition(marks, v.duration, current.settings)
           const options = { hasNext: following !== undefined, autoNext: current.settings.autoNext, cancelled: current.cancelled }
           if ((!current.suspendTimeline && Math.floor(previous) !== Math.floor(position)) ||
             (Number.isFinite(v.duration) && current.time.duration !== v.duration) ||
-            showSkipIntro(previous, source, current.settings) !== showSkipIntro(position, source, current.settings) ||
+            showSkipIntro(previous, marks, current.settings) !== showSkipIntro(position, marks, current.settings) ||
             upNextSeconds(previous, end, options) !== upNextSeconds(position, end, options)) refresh()
         }
         // The next episode's source is chosen before this one ends, so it starts without a wait.
-        if (following !== undefined && prepared.current !== following && v.duration > 0 && v.duration - v.currentTime <= PREPARE_NEXT_SECONDS) {
+        if (!current.suppressNext && following !== undefined && prepared.current !== following && shouldPrepareNext(v, current.settings, current.cancelled)) {
           prepared.current = following
           void window.panda.data.playback(item.id, following, sessionPreferences.wantedQuality(current.settings), current.item.episodeKeys?.[following - 1]).catch(() => {})
         }
-        if (!v.paused && current.settings.skipIntro && source.intro && v.currentTime >= source.intro.start && v.currentTime < source.intro.end) v.currentTime = Math.min(source.intro.end, v.duration)
+        if (!v.paused && !v.seeking && current.settings.skipIntro && marks.intro && v.currentTime >= marks.intro.start && v.currentTime < marks.intro.end) {
+          const previous = v.currentTime
+          v.currentTime = Math.min(marks.intro.end, v.duration)
+          notify('已跳过片头', { label: '撤销', onClick: () => {
+            if (!active) return
+            setIgnoreChapters(true)
+            seekTo(previous)
+          } })
+        }
         if (started.current && performance.now() - savingAt.current >= HISTORY_SAVE_SECONDS * 1000) { scheduleAnchor(); void save() }
-        if (!v.paused && !v.seeking && current.settings.skipIntro && source.outro !== undefined && v.currentTime >= source.outro && v.currentTime < v.duration) {
-          if (current.settings.autoNext && !current.cancelled && following !== undefined) advanceEpisode(false)
-          else v.currentTime = v.duration
+        if (!v.paused && !v.seeking && current.settings.skipIntro && !current.cancelled &&
+          marks.outro !== undefined && v.currentTime >= marks.outro && v.currentTime < v.duration) {
+          v.currentTime = v.duration
         }
       })
       on('ended', () => { setSourceNotice(undefined); advance() })
@@ -1671,13 +1835,21 @@ function PlayerMedia({
   }
   const gesturesEnabled = activeFullscreenGestures && ready && !casting && !danmuOpen && !panelOpen && !error
   const gestures = usePlayerGestures({
-    video, idle: hideControls, enabled: gesturesEnabled, zoomEnabled: gesturesEnabled,
+    video, idle: hideControls, enabled: gesturesEnabled && !toolsOpen, zoomEnabled: gesturesEnabled,
+    holdRate: state.settings.holdSpeed ?? 2, volume: level, brightness: brightness ?? 0.7,
+    onLevel: (kind, value) => {
+      if (kind === 'volume' && appleMobile) return showOsd('volume', '请使用设备音量键')
+      if (kind === 'volume') return setVolume(value, true)
+      setBrightness(value)
+      showOsd('sliders', '亮度 ' + Math.round(value * 100) + '%')
+    },
     currentZoom: currentEffectiveZoom,
     onToggle: play, onPreview: setSwipePreview, onSeek: seekTo, onReveal: wake, onHide: hide,
     onPinchChange: target => applyPinch(target, false),
     onPinchEnd: target => applyPinch(target, true),
   })
   const legacyTouch = mobile && typeof window.PointerEvent === 'undefined'
+  const inlineTapTime = useRef<{ time: number; x: number; y: number }>(undefined)
   const onVideoClick = (event: React.MouseEvent<HTMLVideoElement>) => {
     if (locked) return
     // Releasing a fullscreen hold after Back can still synthesize a click on
@@ -1687,6 +1859,18 @@ function PlayerMedia({
     if (danmuOpen) setDanmuOpen(false)
     else if (!mobile) play()
     else if ((legacyTouch || (inlineTap && mini)) && !casting && !busy && !error) {
+      const now = Date.now()
+      const previous = inlineTapTime.current
+      if (previous && isDoubleTap(previous, event.clientX, event.clientY, now)) {
+        inlineTapTime.current = undefined
+        const rect = event.currentTarget.getBoundingClientRect()
+        const ratio = (event.clientX - rect.left) / rect.width
+        if (ratio < 0.3) seekTo(event.currentTarget.currentTime - SEEK_STEP_SECONDS)
+        else if (ratio > 0.7) seekTo(event.currentTarget.currentTime + SEEK_STEP_SECONDS)
+        else play()
+        return
+      }
+      inlineTapTime.current = { x: event.clientX, y: event.clientY, time: now }
       if (hideControls) wake()
       else hide()
     }
@@ -1813,6 +1997,7 @@ function PlayerMedia({
     : <MobilePlayerPicker compact label={extra.pictureSize} value={videoZoom > MIN_VIDEO_ZOOM ? 'contain' : videoFitMode} items={PICTURE_ITEMS}
       onChange={changeVideoFitMode} onOpenChange={onPickerOpenChange}>{pictureButtonLabel}</MobilePlayerPicker>) : null
   const frameStyle = videoFrameStyle(videoFitMode, videoZoom, Boolean(mobileFullscreen && !mini))
+  const videoStyle = appleMobile && brightness !== undefined ? { ...frameStyle, filter: 'brightness(' + brightness + ')' } : frameStyle
   const pinchText = gestures.zooming
     ? gestures.zooming.snapped === 'contain' ? extra.pictureRestored
       : gestures.zooming.snapped === 'cover' ? extra.pictureFilled
@@ -1827,10 +2012,11 @@ function PlayerMedia({
     else if (ep !== episode || key !== episodeKey) go(episodePath(item.id, ep, key), { replace: true })
   }
   return <Dialog.Root open={!inlinePicker && panelOpen} onOpenChange={inlinePicker ? undefined : setPanelOpen}><Shell className="player" ref={root} data-embedded={dataAttr(embedded)} data-mini={dataAttr(mini)} data-paused={dataAttr(paused)} data-waiting={dataAttr(busy && !error)} data-error={dataAttr(error)} data-casting={dataAttr(casting)} data-idle={dataAttr(hideControls)}
+    data-status-bar={mobileFullscreen ? bar : undefined}
     data-locked={dataAttr(locked)} data-up-next={dataAttr(mini && upNext !== null && !panelOpen)}
     data-choosing-episode={dataAttr(mobile && panelOpen)} data-gesturing={dataAttr(mobile && (gestures.boosting || gestures.zooming || dragPosition !== null))}
     onPointerDown={mobile ? undefined : wake} onFocus={wake} onKeyDown={wake}>
-    <video className="player__video" ref={video} style={frameStyle} playsInline preload="auto" crossOrigin="anonymous" poster={embedded ? undefined : (item.backdrop ?? undefined)}
+    <video className="player__video" ref={video} style={videoStyle} playsInline preload="auto" crossOrigin="anonymous" poster={embedded ? undefined : (item.backdrop ?? undefined)}
       onPointerDownCapture={() => { inlinePress.current = mini }}
       {...(activeFullscreenGestures ? gestures.handlers : {})} onContextMenu={mobile ? event => event.preventDefault() : undefined}
       onClick={onVideoClick} onDoubleClick={mobile ? undefined : toggleFullscreen} />
@@ -1850,6 +2036,11 @@ function PlayerMedia({
     <header className="player__top" inert={hideControls || panelOpen} onPointerDown={mobile ? wake : undefined}>
       <IconButton name="arrow-left" className="icon-btn--lg" label={fullscreen && embedded ? t.player.exitFullscreen : t.action.back} shortcut={mobileFullscreen ? undefined : 'Esc'} onClick={leave} />
       <div className="player__heading"><span className="player__title" role="heading" aria-level={1} title={item.title}>{item.title}</span>{episodeHeading(item, episode) && <span className="player__ep">{episodeHeading(item, episode)}</span>}</div>
+      {mobile && showStatus && fullscreen && window.panda.window.rotatePlayerInPage && <time>{new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time>}
+      {mobile && canPip && <IconButton name="pip" label={t.player.pip} onClick={() => void pip()} disabled={!ready} />}
+      {ready && currentMedia && !casting && <IconButton name="more" label="播放工具" onClick={() => setToolsOpen(true)} />}
+      {session.compact && <IconButton name="fullscreen-exit" label="退出迷你模式" onClick={() => session.toggleCompact?.()} />}
+      {mobile && !level && !casting && <IconButton name="volume-mute" label={t.player.unmute} onClick={mute} />}
       {cast?.kind === 'dlna' && currentMedia && <DlnaCasting key={`${episode}:${currentMedia.url}`} bridge={cast} media={currentMedia} video={video} player={root} enabled={ready && !error} title={[item.title, episodeHeading(item, episode)].filter(Boolean).join(' · ')} notify={notify}
         onConnecting={value => { dlnaConnecting.current = value }} onStart={startCast} onPosition={value => {
           dlnaPosition.current = value
@@ -1876,7 +2067,7 @@ function PlayerMedia({
         <span>{swipePreview.delta > 0 ? '+' : ''}{fmt(t.player.seconds, { n: swipePreview.delta })}</span>
       </> : <><Icon name="forward" /><span>{fmt(extra.holdSpeed, { speed: gestures.holdRate })}</span></>}
     </div> : <div className="osd" role="status" data-open={dataAttr(feedback)}>{feedback && <><Icon name={feedback.name} /><span>{feedback.text}</span></>}</div>}
-    <button className="btn btn--glass player__skip" data-open={dataAttr(!casting && showSkipIntro(time.position, currentMedia ?? {}, state.settings) && upNext === null && !panelOpen)} onClick={() => { if (currentMedia?.intro) seekTo(currentMedia.intro.end) }}>{t.player.skipIntro}</button>
+    <button className="btn btn--glass player__skip" data-open={dataAttr(!casting && showSkipIntro(time.position, marks, state.settings) && upNext === null && !panelOpen)} onClick={() => { if (marks.intro) seekTo(marks.intro.end) }}>{t.player.skipIntro}</button>
     <div className="upnext" data-open={dataAttr(upNext !== null && !panelOpen)}><div className="upnext__label">{upNext !== null && fmt(t.player.upNext, { n: upNext })}</div><div className="upnext__title">{upcoming !== undefined && episodeHeading(item, upcoming)}</div><div className="upnext__actions"><button className="btn btn--primary btn--sm" onClick={next}>{t.player.playNow}</button><button className="btn btn--ghost btn--sm" onClick={() => setCancelled(true)}>{t.action.cancel}</button></div></div>
     <div className="player__bottom" data-has-next={dataAttr(mobileFullscreen && hasNext)} hidden={casting || mobileError} inert={casting || hideControls || mobileError || panelOpen} onPointerDown={mobile ? wake : undefined}>
       <div className="seek" ref={seekBar} role="slider" tabIndex={ready ? 0 : -1} aria-label={t.player.seek} aria-disabled={!ready} aria-valuemin={0} aria-valuemax={time.duration} aria-valuenow={Math.floor(position)} aria-valuetext={clock(position)} data-dragging={dataAttr(timelineDrag !== null)}
@@ -1964,7 +2155,7 @@ function PlayerMedia({
         {!mini && qualityPicker}
         {!mini && picturePicker}
         {!mini && linePicker}
-        {!embedded && document.pictureInPictureEnabled && <IconButton name="pip" label={t.player.pip} onClick={() => void pip()} disabled={!ready} side="top" />}
+        {!embedded && canPip && <IconButton name="pip" label={t.player.pip} onClick={() => void pip()} disabled={!ready} side="top" />}
         <IconButton className="player__fullscreen" name={showExitFullscreen ? 'fullscreen-exit' : 'fullscreen'}
           label={showExitFullscreen ? t.player.exitFullscreen : t.player.fullscreen} shortcut="F" onClick={toggleFullscreen} side="top" />
       </div></div>
@@ -1973,6 +2164,29 @@ function PlayerMedia({
       <button type="button" className="player__lock" aria-label={extra.lockScreen} onPointerDown={wake} onClick={() => setLocked(true)}>
         <Icon name="unlock" size="lg" />
       </button>}
+    {toolsOpen && ready && currentMedia && video.current && <PlayerTools video={video.current} hls={hls.current} media={currentMedia}
+      title={[item.title, episodeHeading(item, episode)].filter(Boolean).join(' · ')}
+      {...keys} line={currentLine?.name} close={() => { setToolsOpen(false); wake() }}
+      replay={() => {
+        setToolsOpen(false)
+        setCancelled(false)
+        setIgnoreChapters(true)
+        seekTo(0)
+        if (video.current?.paused) play()
+      }}>
+      {window.panda.syncHistory && state.settings.lanHistory && state.settings.pairedOnly && !state.settings.privateMode &&
+        <button onClick={() => void handoffPlayback()}>接力到配对设备</button>}
+      {session.floatVideo && <button onClick={() => {
+        setToolsOpen(false)
+        void session.floatVideo?.().catch(error => notify(errorText(error)))
+      }}>应用内悬浮</button>}
+      {session.toggleCompact && !fullscreen && <button onClick={() => {
+        setToolsOpen(false)
+        session.toggleCompact?.()
+      }}>{session.compact ? '还原窗口' : '迷你播放器'}</button>}
+      {state.settings.skipIntro && <button aria-pressed={ignoreChapters} onClick={() => setIgnoreChapters(!ignoreChapters)}>本集不跳过</button>}
+    </PlayerTools>}
+    {session.floating && <button className="float-toggle" aria-label={paused ? '小窗播放' : '小窗暂停'} onClick={play}><Icon name={paused ? 'play' : 'pause'} /></button>}
     {locked && <LockedScreen onUnlock={() => setLocked(false)} />}
     {embedded && danmuPanel && appHost && createPortal(<>
       {fullscreenView && <div className="danmu-sheet__scrim" onClick={() => setDanmuOpen(false)} />}

@@ -17,6 +17,7 @@ import { pageMemory, pageMemoryKey } from './page-memory'
 import { usePagedLibrary } from './library'
 import { isMobilePlatform, type FormFactor } from './device'
 import { RouteSettings } from './RouteSettings'
+import { PairingSettings, CollectionEditor, OfflineLibrary } from './LibraryTools'
 import { AboutNotices } from './AboutNotices'
 
 const WatchPlayer = memo(lazy(() => import('./Player')))
@@ -874,9 +875,14 @@ function HistorySync({ setting = false }: { setting?: boolean }) {
   const enabled = !!state.settings.lanHistory
   const sync = window.panda.syncHistory
   if (!sync) return null
+  if (state.settings.privateMode && !setting) return <span>无痕模式已暂停同步</span>
   const run = async () => {
+    if (!enabled && state.settings.pairedOnly) {
+      const paired = await window.panda.pairing?.fingerprint().catch(() => null)
+      if (!paired) return notify('请先在设置中完成设备配对')
+    }
     if (!enabled && !await confirm({
-      title: extra.historyEnable, description: extra.historyPrivacy, confirm: setting ? extra.historyAllow : extra.historyEnableNow,
+      title: extra.historyEnable, description: state.settings.pairedOnly ? '仅与持有相同配对码的设备交换观看进度。' : extra.historyPrivacy, confirm: setting ? extra.historyAllow : extra.historyEnableNow,
     })) return
     setBusy(true)
     try {
@@ -903,13 +909,21 @@ export function LibraryPage({ historyTab }: { historyTab: boolean }) {
   const { state, dispatch } = useUser()
   const confirm = useConfirm()
   const notify = useNotify()
-  const ids = historyTab ? state.history.map(entry => entry.id) : state.favorites
+  const [folder, setFolder] = useState('')
+  const folders = new Set(['想看', '在看', '已看完'])
+  for (const row of Object.values(state.collections ?? {})) if (row.folder) folders.add(row.folder)
+  const favorites = state.favorites.filter(id => !folder || state.collections?.[id]?.folder === folder)
+  const ids = historyTab ? state.history.map(entry => entry.id) : favorites
   const clear = async () => {
     if (!await confirm({ title: t.me.clearHistoryTitle, confirm: t.action.clear, danger: true })) return
     try { await dispatch({ type: 'history:clear' }); notify(t.toast.cleared) } catch (error) { notify(errorText(error)) }
   }
   return <main className="page"><h1 className="sr-only">{historyTab ? t.me.history : t.me.favorites}</h1><header className="page__head"><Tabs variant="title" value={historyTab ? 'history' : 'favorites'} items={[{ value: 'favorites', label: t.me.favorites }, { value: 'history', label: t.me.history }]} onChange={value => go(value === 'history' ? '/me/history' : '/me', { replace: true })} />
     <div className="page__tools">{historyTab && <HistorySync />}{historyTab && state.history.length > 0 && <button className="text-btn" onClick={() => void clear()}>{t.action.clear}</button>}</div></header>
+    {!historyTab && state.favorites.length > 0 && <div className="play-options library-folders">
+      <button aria-pressed={!folder} onClick={() => setFolder('')}>全部</button>
+      {Array.from(folders).map(name => <button key={name} aria-pressed={folder === name} onClick={() => setFolder(name)}>{name}</button>)}
+    </div>}
     <LibraryResults key={route.key} cacheKey={pageMemoryKey(route.path, route.query)} ids={ids} historyTab={historyTab} history={state.history} />
   </main>
 }
@@ -939,11 +953,31 @@ function LibraryResults({ ids, historyTab, history, cacheKey }: { ids: string[];
     observer.observe(sentinel.current)
     return () => observer.disconnect()
   }, [result.hasMore, result.loading, result.error])
+  const [query, setQuery] = useState('')
+  const [kind, setKind] = useState('')
+  const [days, setDays] = useState(0)
   const byId = new Map(result.items.map(item => [item.id, item]))
+  const visible = history.filter(entry => {
+    const item = byId.get(entry.id)
+    if (!item || (kind && item.type !== kind)) return false
+    if (days && Date.now() - entry.at > days * 86400000) return false
+    return item.title.toLowerCase().includes(query.trim().toLowerCase())
+  })
   const positions = new Map(ids.map((id, index) => [id, index]))
   const failureText = (code: string) => code === 'NOT_FOUND' ? extra.notFound : code === 'TIMEOUT' ? extra.timeout : code === 'NETWORK' ? t.state.offline : code === 'RATE_LIMITED' ? extra.rateLimited : extra.unavailable
   return <>
-    {!result.loaded && result.loading ? <SkeletonGrid wide={historyTab} /> : result.items.length ? historyTab ? groupHistory(history.filter(entry => byId.has(entry.id))).map(group => <section className="group" key={group.label}><h2 className="group__label">{group.label}</h2><div className="grid grid--wide">{group.items.map(entry => <ContinueCard history={entry} item={byId.get(entry.id)!} key={entry.id} />)}</div></section>) : <div className="grid grid--poster">{result.items.map(item => <MediaCard item={item} key={item.id} />)}</div> : !ids.length ? <EmptyState icon={historyTab ? 'history' : 'bookmark'} text={historyTab ? t.me.emptyHistory : t.me.emptyFavorites} /> : null}
+    {historyTab && ids.length > 0 && <div className="play-options library-folders">
+      <input type="search" placeholder="搜索已加载的历史" aria-label="搜索观看历史" value={query} onChange={e => setQuery(e.target.value)} />
+      <select aria-label="观看类型" value={kind} onChange={e => setKind(e.target.value)}>
+        <option value="">全部类型</option><option value="movie">电影</option><option value="tv">电视剧</option>
+        <option value="anime">动漫</option><option value="variety">综艺</option><option value="doc">纪录片</option>
+      </select>
+      <select aria-label="观看时间" value={days} onChange={e => setDays(Number(e.target.value))}>
+        <option value="0">全部时间</option><option value="7">近七天</option><option value="30">近三十天</option>
+      </select>
+    </div>}
+    {historyTab && result.items.length > 0 && !visible.length && <p>当前没有匹配的记录</p>}
+    {!result.loaded && result.loading ? <SkeletonGrid wide={historyTab} /> : result.items.length ? historyTab ? groupHistory(visible).map(group => <section className="group" key={group.label}><h2 className="group__label">{group.label}</h2><div className="grid grid--wide">{group.items.map(entry => <ContinueCard history={entry} item={byId.get(entry.id)!} key={entry.id} />)}</div></section>) : <div className="grid grid--poster">{result.items.map(item => <div key={item.id}><MediaCard item={item} /><CollectionEditor item={item} /></div>)}</div> : !ids.length ? <EmptyState icon={historyTab ? 'history' : 'bookmark'} text={historyTab ? t.me.emptyHistory : t.me.emptyFavorites} /> : null}
     {result.failures.length > 0 && <section className="setgroup library-failures"><h2 className="setgroup__label">{extra.partialMetadata}</h2>{result.failures.map(failure => {
       const position = positions.get(failure.id)
       if (position === undefined) return null
@@ -996,6 +1030,33 @@ const PlaybackSettings = memo(function PlaybackSettings({ mobile }: { mobile: bo
         <span>{speedLabel(speed)}</span><Icon name="chevron-down" size="sm" />
       </Choice>
     </div>
+    {mobile && <>
+      <label className="setrow"><span className="setrow__label">全屏系统栏</span>
+        <select className="play-choice" value={state.settings.statusBar ?? 'controls'} onChange={e => change({ statusBar: e.target.value as Settings['statusBar'] })}>
+          <option value="controls">跟随控制栏</option><option value="hidden">始终隐藏</option>
+          <option value="visible">始终显示</option><option value="top">仅显示顶部</option>
+        </select>
+      </label>
+      <label className="setrow"><span className="setrow__label">长按倍速</span>
+        <select className="play-choice" value={state.settings.holdSpeed ?? 2} onChange={e => change({ holdSpeed: e.target.value === '3' ? 3 : 2 })}>
+          <option value="2">2×</option><option value="3">3×</option>
+        </select>
+      </label>
+    </>}
+    <label className="setrow"><span className="setrow__label">系统画中画</span>
+      <select className="play-choice" value={state.settings.pipMode ?? 'manual'} onChange={e => change({ pipMode: e.target.value as Settings['pipMode'] })}>
+        <option value="manual">手动开启</option><option value="auto">自动进入（需系统支持）</option><option value="off">关闭</option>
+      </select>
+    </label>
+    {(['privateMode', 'mobilePreload', 'backgroundAudio'] as const).map(key => {
+      if (key !== 'privateMode' && !mobile) return null
+      const labels = { privateMode: '无痕观看（暂停同步）', mobilePreload: '移动网络预加载下一集', backgroundAudio: '后台播放声音' }
+      const checked = Boolean(state.settings[key])
+      return <div className="setrow" key={key}><span className="setrow__label">{labels[key]}</span>
+        <button type="button" role="switch" className="switch" aria-label={labels[key]} aria-checked={checked}
+          data-checked={dataAttr(checked)} onClick={() => change({ [key]: !checked })}><span className="switch__thumb" /></button>
+      </div>
+    })}
     <RouteSettings />
   </section>
 })
@@ -1008,6 +1069,16 @@ export const SettingsPage = memo(function SettingsPage({ tablet }: { tablet: boo
   const [checking, setChecking] = useState(false)
   const [downloading, setDownloading] = useState(false)
   const [installing, setInstalling] = useState(false)
+  const purge = async () => {
+    const approved = await confirm({
+      title: '清除本机记录和恢复备份？',
+      description: '同时清除观看、分集和搜索记录，保留收藏与离线视频。不会删除其他设备上的记录，之后同步可能重新导入。',
+      confirm: '确认彻底清除', danger: true,
+    })
+    if (!approved) return
+    try { await dispatch({ type: 'history:purge' }); notify(t.toast.cleared) }
+    catch (error) { notify(errorText(error)) }
+  }
   const [downloadPercent, setDownloadPercent] = useState<number>()
   const [update, setUpdate] = useState<{ version?: string; message: string; showReleases?: boolean; canDownload?: boolean; downloaded?: boolean }>()
   useEffect(() => window.panda.app.onUpdateProgress(({ transferred, total }) => {
@@ -1093,9 +1164,11 @@ export const SettingsPage = memo(function SettingsPage({ tablet }: { tablet: boo
     {!tablet && <header className="page__head"><h1 className="page__title">{t.settings.title}</h1></header>}
     <div className="settings__body">
     <PlaybackSettings mobile={mobile} />
+    {window.panda.offline && <OfflineLibrary />}
     <section className="setgroup">
       <h2 className="setgroup__label">{mobile && <Icon name="history" size="sm" />}{t.settings.data}</h2>
       <HistorySync setting />
+      {window.panda.pairing && <PairingSettings />}
       <div className="setrow">
         <span className="setrow__label">{mobile ? extra.watchHistory : t.settings.clearHistory}</span>
         <button className="btn btn--sm" aria-label={mobile ? t.settings.clearHistory : undefined} onClick={() => void clear('history')}>{t.action.clear}</button>
@@ -1103,6 +1176,10 @@ export const SettingsPage = memo(function SettingsPage({ tablet }: { tablet: boo
       <div className="setrow">
         <span className="setrow__label">{mobile ? extra.searchHistory : t.settings.clearSearches}</span>
         <button className="btn btn--sm" aria-label={mobile ? t.settings.clearSearches : undefined} onClick={() => void clear('search')}>{t.action.clear}</button>
+      </div>
+      <div className="setrow">
+        <span className="setrow__label">本机观看和搜索记录（含恢复备份）</span>
+        <button className="btn btn--sm" onClick={() => void purge()}>彻底清除</button>
       </div>
     </section>
     <section className="setgroup"><h2 className="setgroup__label">{mobile && <Icon name="info" size="sm" />}{t.settings.about}</h2><div className="about"><img className="about__mark" src={logo} alt="" /><div><div className="about__name">{t.app.name}</div>{info.data && <div className="about__version">{fmt(t.app.version, { v: info.data.version })}</div>}</div><button className="btn btn--sm" disabled={checking || downloading || installing} onClick={() => void check()}>{checking ? extra.updateChecking : t.settings.checkUpdate}</button></div>

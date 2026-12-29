@@ -223,6 +223,14 @@ export interface HistoryEntry {
 export interface Settings {
   /** This device may exchange viewing history on its local network. Off by default. */
   lanHistory?: boolean
+  pairedOnly?: boolean
+  mobilePreload?: boolean
+  privateMode?: boolean
+  backgroundAudio?: boolean
+  statusBar?: 'controls' | 'hidden' | 'visible' | 'top'
+  pipMode?: 'manual' | 'auto' | 'off'
+  holdSpeed?: 2 | 3
+  loopEpisode?: boolean
   /** 自动播放下一集 */
   autoNext: boolean
   /** 自动跳过片头片尾 */
@@ -250,7 +258,14 @@ export interface Settings {
   danmuBlockWords?: string[]
 }
 
+export type ChapterPreset = { intro: number; outro: number }
+export type CollectionInfo = { folder?: string; count?: number; weekday?: number }
+
 export interface UserState {
+  /** 仅在本机保留各集的断点，局域网只交换每部作品的最新进度。 */
+  episodeHistory?: HistoryEntry[]
+  chapterPresets?: Record<string, ChapterPreset>
+  collections?: Record<string, CollectionInfo>
   /** 收藏的片子 id，新的在前 */
   favorites: string[]
   favoriteListings: Record<string, CatalogueIdentity>

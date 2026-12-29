@@ -1,8 +1,9 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Page, type Route } from '@playwright/test'
 import { join } from 'node:path'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
-import { fmt } from '../src/contract/copy'
+import { fmt, t } from '../src/contract/copy'
+import type { HistoryEntry } from '../src/contract/types'
 import { extra } from '../src/copy.extra'
 import { initialUserState } from '../src/shared/user-state'
 import { sha256Hex } from '../src/shared/hash'
@@ -152,6 +153,273 @@ async function openInlinePlayer(page: Page, base = origin) {
   await page.goto(`${base}/#/detail/${work}`)
   await expect(page.locator('.player__video')).toBeAttached({ timeout: 15_000 })
 }
+
+async function prepareSeries(page: Page, autoNext: boolean, pair?: string) {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const host = await videoHost(readFileSync(join('e2e', 'fixtures', 'alignment.mp4')))
+  page.once('close', host.close)
+  const { files, sources, failures } = await mobileFixture(page, 'android', host.origin)
+  sources.splice(1)
+  const user = initialUserState()
+  user.settings.autoNext = autoNext
+  user.settings.muted = true
+  if (pair) {
+    user.settings.lanHistory = true
+    user.settings.pairedOnly = true
+    files.set('history-pair', JSON.stringify(pair))
+  }
+  files.set(primary, JSON.stringify(user))
+  const requests: string[] = []
+  await page.route(host.origin + '/__panda/fetch', route => {
+    const upstream = new URL(route.request().postDataJSON().url)
+    if (/\/(tv|movie)\/1001$/.test(upstream.pathname)) {
+      return route.fulfill({ json: { id: '1001', title: '回归影片', type: 'tv', episodes_count: 2, year: '2023' } })
+    }
+    if (upstream.hostname === 'a.fixture.example.org') return route.fulfill({ json: { list: [{
+      vod_id: '10', vod_name: '回归影片', type_name: '国产剧', vod_year: '2023', vod_play_from: 'fixture',
+      vod_play_url: '第1集$https://media.fixture.example.org/1.mp4#第2集$https://media.fixture.example.org/2.mp4',
+    }] } })
+    return route.fallback()
+  })
+  await page.route(host.origin + '/__panda/seg/test-token?*', route => {
+    const url = new URL(route.request().url())
+    requests.push(Buffer.from(url.searchParams.get('u')!, 'base64url').toString())
+    return route.continue()
+  })
+  return { files, requests, failures, base: host.origin }
+}
+
+function videoSeconds(video: HTMLVideoElement) {
+  return video.currentTime
+}
+
+async function playbackSeries(page: Page, autoNext: boolean) {
+  const series = await prepareSeries(page, autoNext)
+  await openInlinePlayer(page, series.base)
+  const video = page.locator('.player__video')
+  await expect.poll(() => video.evaluate(videoSeconds)).toBeGreaterThan(0.25)
+  return { video, ...series }
+}
+
+// 只替代原生发现和传输。两个页面分别从自己的存储读取配对信息，生成、校验并合并消息。
+async function pairedSeries(page: Page, pair: string, peer?: (frame: string) => Promise<string>) {
+  const series = await prepareSeries(page, false, pair)
+  const sent: HistoryEntry[][] = []
+  let incoming: string | undefined
+  let reply: string | undefined
+  async function exchange(frame?: string): Promise<string> {
+    incoming = frame
+    reply = undefined
+    await page.evaluate(id => window.__pandaHistory!(id), crypto.randomUUID())
+    if (!reply) throw new Error('Missing history reply')
+    return reply
+  }
+  async function transport(route: Route) {
+    const body = route.request().postDataJSON()
+    if (body.action === 'read') return route.fulfill({ json: { data: incoming } })
+    if (body.action === 'reply') reply = body.data
+    if (body.action === 'sync') {
+      // 在原生端请求发送的瞬间取快照，避免后续 pause 事件补写掩盖时序错误。
+      sent.push(JSON.parse(series.files.get(primary)!).history)
+      if (!peer) return route.fulfill({ json: { synced: 0, failed: 0 } })
+      const request = await exchange()
+      const response = await peer(request)
+      await exchange(response)
+      return route.fulfill({ json: { synced: 1, failed: 0 } })
+    }
+    return route.fulfill({ json: {} })
+  }
+  await page.route(series.base + '/__panda/history-sync', transport)
+  return { ...series, exchange, sent }
+}
+
+test('playback regression: manual handoff pauses and persists before the paired player resumes', async function ({ page }) {
+  const pair = crypto.randomUUID().replaceAll('-', '')
+  const other = await page.context().newPage()
+  const receiver = await pairedSeries(other, pair)
+  const sender = await pairedSeries(page, pair, receiver.exchange)
+  await other.goto(receiver.base + '/#/me/history')
+  await expect(other.getByText(t.me.emptyHistory)).toBeVisible()
+  await openInlinePlayer(page, sender.base)
+  const video = page.locator('.player__video')
+  await expect.poll(() => video.evaluate(videoSeconds)).toBeGreaterThan(0.25)
+  await page.getByRole('button', { name: '播放工具', exact: true }).click()
+  await video.evaluate((v: HTMLVideoElement) => { v.currentTime = 12 })
+  await expect.poll(() => video.evaluate(videoSeconds)).toBeGreaterThan(13)
+  await expect(video).toHaveJSProperty('paused', false)
+  await page.getByRole('button', { name: '接力到配对设备' }).click()
+  await expect(page.getByText('进度已发送，请在配对设备的观看历史中继续')).toBeVisible()
+  await expect(video).toHaveJSProperty('paused', true)
+  const pausedAt = Math.floor(await video.evaluate(videoSeconds))
+  expect(sender.sent).toHaveLength(1)
+  expect(sender.sent[0][0]).toMatchObject({ id: work, episode: 1, position: pausedAt })
+  expect(JSON.parse(receiver.files.get(primary)!).history).toEqual(sender.sent[0])
+  await other.locator('.card[data-id="' + work + '"] .card__link').click()
+  await expect(other.locator('.episode-strip [data-current]')).toHaveText('1')
+  const resumed = other.locator('.player__video')
+  await expect.poll(() => resumed.evaluate(videoSeconds)).toBeGreaterThan(pausedAt)
+  await expect(resumed).toHaveJSProperty('paused', false)
+})
+
+test('playback regression: manual handoff stops before sync if the progress write fails', async function ({ page }) {
+  const sender = await pairedSeries(page, crypto.randomUUID().replaceAll('-', ''))
+  await openInlinePlayer(page, sender.base)
+  const video = page.locator('.player__video')
+  await expect.poll(() => video.evaluate(videoSeconds)).toBeGreaterThan(0.25)
+  await page.getByRole('button', { name: '播放工具', exact: true }).click()
+  sender.failures.write = true
+  await page.getByRole('button', { name: '接力到配对设备' }).click()
+  await expect(page.getByText('未能保存当前进度，已停止接力')).toBeVisible()
+  await expect(video).toHaveJSProperty('paused', true)
+  expect(sender.sent).toHaveLength(0)
+})
+
+test('playback regression: paused 96 percent resumes the same episode without preloading and can unmute', async ({ page }) => {
+  const { video, files, requests, base } = await playbackSeries(page, false)
+  await video.evaluate((v: HTMLVideoElement) => v.pause())
+  await page.getByRole('button', { name: t.player.unmute, exact: true }).click()
+  await expect(video).toHaveJSProperty('muted', false)
+  const track = await page.locator('.seek__track').boundingBox()
+  await page.mouse.click(track!.x + track!.width * 0.96, track!.y + track!.height / 2)
+  const latest = () => JSON.parse(files.get(primary)!).history[0]
+  await expect.poll(latest).toMatchObject({ episode: 1, position: 28 })
+  await page.goto(base + '/#/me/history')
+  await expect(video).toHaveCount(0)
+  await openInlinePlayer(page, base)
+  await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThanOrEqual(28)
+  await video.evaluate((v: HTMLVideoElement) => v.pause())
+  expect(requests.some(url => url.endsWith('/1.mp4'))).toBe(true)
+  expect(requests.some(url => url.endsWith('/2.mp4'))).toBe(false)
+})
+
+test('playback regression: cancelling up next only lasts until replay', async ({ page }) => {
+  const { video } = await playbackSeries(page, true)
+  await video.evaluate((v: HTMLVideoElement) => { v.currentTime = v.duration - 4 })
+  await page.locator('.upnext[data-open] .btn--ghost').click()
+  await video.evaluate((v: HTMLVideoElement) => { v.currentTime = v.duration - 0.35 })
+  await expect(video).toHaveJSProperty('ended', true)
+  await page.getByRole('button', { name: '播放工具', exact: true }).click()
+  await page.getByRole('button', { name: '从头播放' }).click()
+  await expect(video).toHaveJSProperty('paused', false)
+  await video.evaluate((v: HTMLVideoElement) => { v.currentTime = v.duration - 2 })
+  await expect(page.locator('.upnext[data-open]')).toBeVisible()
+  await expect(page.locator('.episode-strip [data-current]')).toHaveText('2')
+})
+
+test('playback regression: floating restores the same video and sleep wins over loop and auto next', async ({ page }) => {
+  const { video } = await playbackSeries(page, true)
+  const original = await video.elementHandle()
+  await page.getByRole('button', { name: '播放工具', exact: true }).click()
+  await page.getByRole('button', { name: '本集结束' }).click()
+  await page.getByRole('button', { name: '单集循环' }).click()
+  await page.getByRole('button', { name: '应用内悬浮' }).click()
+  await expect(page.locator('.watch-float video')).toBeVisible()
+  expect(await video.evaluate((v, previous) => v === previous, original)).toBe(true)
+  await page.getByRole('button', { name: '小窗暂停' }).click()
+  await expect(video).toHaveJSProperty('paused', true)
+  await page.getByRole('button', { name: '恢复播放页' }).click()
+  await expect(page.locator('.watch-float')).toHaveCount(0)
+  expect(await video.evaluate((v, previous) => v === previous, original)).toBe(true)
+  await video.evaluate(async (v: HTMLVideoElement) => { v.currentTime = v.duration - 0.5; await v.play() })
+  await expect(page.getByText('定时播放已结束')).toBeVisible()
+  await expect(video).toHaveJSProperty('ended', true)
+  await expect(page.locator('.episode-strip [data-current]')).toHaveText('1')
+})
+
+test('playback regression: only authorized MP4 is written and local playback needs no catalogue', async ({ page }) => {
+  const { video, files, base } = await playbackSeries(page, false)
+  await video.evaluate((v: HTMLVideoElement) => v.pause())
+  let blocks: Buffer[] = []
+  await page.route(base + '/__panda/offline/**', route => {
+    const request = route.request()
+    if (request.method() === 'GET') return route.fulfill({ body: Buffer.concat(blocks), contentType: 'video/mp4' })
+    if (request.method() === 'PUT') blocks.push(request.postDataBuffer()!)
+    if (request.method() === 'DELETE') blocks = []
+    return route.fulfill({ status: 204 })
+  })
+  await page.getByRole('button', { name: '播放工具', exact: true }).click()
+  await page.getByRole('button', { name: '缓存 MP4', exact: true }).click()
+  await page.locator('.dialog').getByText('取消').click()
+  expect(files.has('offline-index')).toBe(false)
+  expect(blocks).toHaveLength(0)
+  await page.getByRole('button', { name: '缓存 MP4', exact: true }).click()
+  await page.getByRole('button', { name: '我有权缓存，开始保存' }).click()
+  await expect.poll(() => JSON.parse(files.get('offline-index') ?? '[]')[0]?.complete).toBe(true)
+  expect(blocks).toHaveLength(2)
+  expect(Buffer.concat(blocks).equals(readFileSync(join('e2e', 'fixtures', 'alignment.mp4')))).toBe(true)
+  await page.goto(base + '/#/settings')
+  await page.route(base + '/__panda/fetch', route => route.abort())
+  await page.reload()
+  const library = page.locator('.offline-library')
+  await library.getByText('离线播放', { exact: true }).click()
+  await expect.poll(() => library.locator('video').evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThan(0)
+  await library.getByText('关闭离线播放').click()
+  await library.getByText('删除', { exact: true }).click()
+  await page.locator('.dialog').getByText('删除', { exact: true }).click()
+  await expect.poll(() => files.get('offline-index')).toBe('[]')
+  expect(blocks).toHaveLength(0)
+})
+
+test('playback regression: a pairing can be revoked and purge overwrites the recovery snapshot', async ({ page }) => {
+  const { files } = await mobileFixture(page, 'android')
+  const user = initialUserState()
+  user.favorites.push(work)
+  user.history = [{ id: work, episode: 1, duration: 30, position: 12, at: 100 }]
+  user.episodeHistory = user.history
+  user.searches = ['回归影片']
+  files.set(primary, JSON.stringify(user))
+  const calls: string[] = []
+  await page.route(origin + '/__panda/history-sync', route => {
+    calls.push(route.request().postDataJSON().action)
+    return route.fulfill({ json: {} })
+  })
+  await page.goto(origin + '/#/settings')
+  const paired = page.getByRole('switch', { name: '仅限配对设备' })
+  const sync = page.getByRole('switch', { name: '局域网同步' })
+  await paired.click()
+  await sync.click()
+  await expect(sync).not.toBeChecked()
+  await page.getByText('生成配对码', { exact: true }).click()
+  await page.getByText('确认配对', { exact: true }).click()
+  await expect(page.getByText(/^已配对 · 编号/)).toBeVisible()
+  await sync.click()
+  await page.locator('.dialog').getByText('开启', { exact: true }).click()
+  await expect(paired).toBeDisabled()
+  await expect.poll(() => calls.at(-1)).toBe('start')
+  await page.getByRole('switch', { name: '无痕观看（暂停同步）' }).click()
+  await expect.poll(() => calls.at(-1)).toBe('stop')
+  await sync.click()
+  await page.getByText('撤销配对', { exact: true }).click()
+  await expect(paired).toBeChecked()
+  await expect.poll(() => files.get('history-pair') === 'null').toBe(true)
+  await page.getByText('彻底清除', { exact: true }).click()
+  await page.locator('.dialog').getByText('确认彻底清除').click()
+  await expect.poll(() => JSON.parse(files.get(primary)!).history).toEqual([])
+  for (const file of [primary, backup]) {
+    expect(JSON.parse(files.get(file)!)).toMatchObject({ favorites: [work], history: [], episodeHistory: [], searches: [] })
+  }
+})
+
+test('playback regression: subtitle offset, manual chapters and diagnostics use the playing video', async ({ page }) => {
+  const { video, files } = await playbackSeries(page, false)
+  await video.evaluate((v: HTMLVideoElement) => v.pause())
+  await page.getByRole('button', { name: '播放工具', exact: true }).click()
+  const tools = page.locator('.play-tools')
+  await tools.locator('input[type=file]').setInputFiles({
+    name: 'test.srt', mimeType: 'application/x-subrip', buffer: Buffer.from('1\n00:00:01,200 --> 00:00:04,000\n回归字幕'),
+  })
+  await tools.getByLabel('字幕偏移（秒）').fill('0.5')
+  await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.textTracks[0]?.cues?.[0]?.startTime)).toBeCloseTo(1.7)
+  await tools.getByLabel('片头', { exact: true }).fill('4')
+  await tools.getByLabel('片尾', { exact: true }).fill('3')
+  await tools.getByText('保存标记', { exact: true }).click()
+  await expect.poll(() => JSON.parse(files.get(primary)!).chapterPresets?.[work + ':all']).toEqual({ intro: 4, outro: 3 })
+  await expect(tools).toContainText('已缓冲')
+  await tools.getByRole('button', { name: '关闭播放工具' }).click()
+  await video.evaluate((v: HTMLVideoElement) => v.play())
+  await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThanOrEqual(4)
+  await expect(page.getByText('已跳过片头')).toBeVisible()
+})
 
 async function expectTimelineAt(page: Page, fraction: number) {
   await expect.poll(() => page.locator('.seek').evaluate((bar, fraction) => {
@@ -674,7 +942,7 @@ for (const legacy of [false, true]) test(`long mobile series keep the current ep
   await expect.poll(() => page.locator('.seek').evaluate(el => Number(el.getAttribute('aria-valuemax')))).toBeGreaterThan(0)
 })
 
-test('mobile video gestures only operate in fullscreen and restore the chosen rate on exit', async ({ page, browserName }) => {
+test('mobile double-tap works inline and fullscreen holds restore the chosen rate on exit', async ({ page, browserName }) => {
   test.setTimeout(45_000)
   const host = await videoHost()
   page.once('close', host.close)
@@ -704,8 +972,10 @@ test('mobile video gestures only operate in fullscreen and restore the chosen ra
     : page.mouse.move(x, y)
   const release = () => session ? session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] }) : page.mouse.up()
   const doubleTap = async () => {
-    await page.touchscreen.tap(66, 104)
-    await page.touchscreen.tap(66, 104)
+    const rect = (await video.boundingBox())!
+    const x = rect.x + rect.width * 0.36
+    await page.touchscreen.tap(x, 104)
+    await page.touchscreen.tap(x, 104)
   }
   const watch = page.locator('.mobile-watch')
   const controls = watch.locator('.player__bottom')
@@ -735,6 +1005,8 @@ test('mobile video gestures only operate in fullscreen and restore the chosen ra
   await page.waitForTimeout(550)
   await expect(video).toHaveJSProperty('playbackRate', 1.25)
   await release()
+  await doubleTap()
+  await expect(video).toHaveJSProperty('paused', true)
   await doubleTap()
   await expect(video).toHaveJSProperty('paused', false)
   await reveal()
@@ -838,7 +1110,7 @@ test('mobile video gestures only operate in fullscreen and restore the chosen ra
   await expect(controls).toHaveCSS('opacity', '0')
   await reveal()
   await doubleTap()
-  await expect(video).toHaveJSProperty('paused', false)
+  await expect(video).toHaveJSProperty('paused', true)
   await session?.detach()
 })
 
@@ -1204,6 +1476,8 @@ for (const device of fullscreenDevices) {
     await page.route(`${host.origin}/__panda/native/*`, async route => {
       const request = route.request()
       const path = new URL(request.url()).pathname
+      // Display requests keep flowing while the native orientation response is held.
+      if (path === '/__panda/native/presentation') return route.fallback()
       const payload = request.postDataJSON() as { enabled?: boolean }
       requests.push({ path, payload })
       if (payload.enabled) await enterResponse.wait
@@ -1842,7 +2116,12 @@ test('Android fullscreen switches gestures to native landscape and restores port
   await page.route(`${host.origin}/__panda/seg/test-token?*`, route => route.continue())
   const requests: string[] = []
   await page.route(`${host.origin}/__panda/native/*`, route => {
-    requests.push(new URL(route.request().url()).pathname)
+    const path = new URL(route.request().url()).pathname
+    if (path === '/__panda/native/presentation') {
+      expect(route.request().postDataJSON()).toMatchObject({
+        playing: expect.any(Boolean), status: expect.any(Boolean), navigation: false,
+      })
+    } else requests.push(path)
     return route.fulfill({ status: 204 })
   })
   try {
@@ -1905,6 +2184,7 @@ test('Android fullscreen switches gestures to native landscape and restores port
       for (const ime of [35, 0]) {
         window.__pandaApplyInsets!(true, () => {
           applied.push(ime)
+          document.documentElement.style.setProperty('--android-status-top', '28px')
           document.documentElement.style.setProperty('--android-sal', '30px')
           document.documentElement.style.setProperty('--android-ime', ime + 'px')
         })
@@ -1917,6 +2197,22 @@ test('Android fullscreen switches gestures to native landscape and restores port
     await expect(page.locator('.app')).toHaveCSS('transform', 'none')
     await expect(video).toHaveJSProperty('clientWidth', portrait.height)
     const landscape = (await video.boundingBox())!
+    expect(landscape).toEqual({ x: 0, y: 0, width: portrait.height, height: portrait.width })
+    const header = watch.locator('.player__top')
+    const back = header.getByRole('button', { name: '退出全屏' })
+    const beforeStatusBar = (await back.boundingBox())!
+    expect(beforeStatusBar.x).toBeGreaterThanOrEqual(30)
+    expect(beforeStatusBar.y).toBeGreaterThanOrEqual(28)
+    // The Android visibility callback can arrive after the controls have faded in.
+    await page.evaluate(() => document.documentElement.style.setProperty('--android-sat', '28px'))
+    expect(await back.boundingBox()).toEqual(beforeStatusBar)
+    const tools = header.getByRole('button', { name: '播放工具' })
+    expect((await tools.boundingBox())!.y).toBeGreaterThanOrEqual(28)
+    await tools.tap()
+    const closeTools = watch.getByRole('button', { name: '关闭播放工具' })
+    await expect(closeTools).toBeVisible()
+    expect((await closeTools.boundingBox())!.y).toBeGreaterThanOrEqual(28)
+    await closeTools.tap()
     await touchSwipe(page,
       { x: landscape.width * 0.45, y: landscape.height / 2 },
       { x: landscape.width * 0.25, y: landscape.height / 2 },
@@ -1933,6 +2229,7 @@ test('Android fullscreen switches gestures to native landscape and restores port
     await watch.locator('.player__danmu-cfg').tap()
     const danmuPanel = page.locator('.danmu-pop')
     await expect(danmuPanel).toBeVisible()
+    expect((await danmuPanel.locator('.danmu-pop__close').boundingBox())!.y).toBeGreaterThanOrEqual(28)
     expect(await danmuPanel.evaluate(element => Boolean(element.closest('.app')))).toBe(true)
     await danmuPanel.locator('input[type="text"]').first().focus()
     expect(requests).toEqual(['/__panda/native/fullscreen'])
@@ -1944,6 +2241,8 @@ test('Android fullscreen switches gestures to native landscape and restores port
     await expect(watch).not.toHaveAttribute('data-fullscreen', '')
     await expect(watch).toHaveAttribute('data-fullscreen-view', '')
     await page.evaluate(() => window.__pandaApplyInsets!(false, () => {
+      document.documentElement.style.setProperty('--android-sat', '24px')
+      document.documentElement.style.setProperty('--android-status-top', '24px')
       document.documentElement.style.setProperty('--android-sal', '0px')
     }))
     await page.setViewportSize(portrait)
@@ -1953,6 +2252,8 @@ test('Android fullscreen switches gestures to native landscape and restores port
     await insets.dispose()
     await expect(watch.locator('.mobile-watch__info')).toBeVisible()
     await expect(watch.locator('.player')).toHaveAttribute('data-mini', '')
+    expect((await video.boundingBox())!.y).toBeCloseTo(24, 0)
+    expect((await header.getByRole('button', { name: '返回' }).boundingBox())!.y).toBeCloseTo(24, 0)
     expect(await page.locator('.app').evaluate(element => getComputedStyle(element).transform)).toBe('none')
     expect(requests).toEqual(['/__panda/native/fullscreen', '/__panda/native/fullscreen'])
     expect(await video.evaluate((element, previous) => element === previous, original)).toBe(true)

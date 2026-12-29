@@ -90,7 +90,7 @@ class PlayerScreen(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val root = FrameLayout(ctx).apply {
         setBackgroundColor(Color.BLACK)
-        keepScreenOn = true
+        keepScreenOn = false
     }
     private val surfaceView = SurfaceView(ctx).apply {
         isFocusable = false
@@ -295,7 +295,11 @@ class PlayerScreen(
     private var upNextCancelled = false
     private var preparedNext: Int? = null
     private var overlayVisible = true
-    private enum class Panel { EPISODES, LINES, QUALITY, SPEED, DANMU }
+    private enum class Panel { EPISODES, LINES, QUALITY, SPEED, DANMU, SLEEP }
+    private val sleepOptions = listOf("取消定时", "本集结束", "再看 2 集", "再看 3 集", "15 分钟", "30 分钟", "60 分钟", "90 分钟")
+    private var sleepJob: Job? = null
+    private var sleepChoice = 0
+    private var sleepEpisodes = 0
 
     private var panelMode: Panel? = null
     private var lastControl: View? = null
@@ -334,6 +338,7 @@ class PlayerScreen(
 
     override fun onHidden() {
         screenShown = false
+        root.keepScreenOn = false
         hideSourceNotice()
         pauseStartupWatch()
         resetProgressWatch()
@@ -544,6 +549,9 @@ class PlayerScreen(
             }
         }
         topShade.addView(clearMarks)
+        val sleepButton = playerControl("定时", TvIcon.HISTORY)
+        sleepButton.setOnClickListener { openPanel(Panel.SLEEP, sleepButton) }
+        topShade.addView(sleepButton)
         danmuBtn.setOnClickListener { openPanel(Panel.DANMU, danmuBtn) }
         topShade.addView(danmuBtn)
         syncDanmu()
@@ -821,6 +829,14 @@ class PlayerScreen(
                         hideSourceNotice()
                         showBuffering(false)
                         val s = nav.app.userStore.get().settings
+                        if (sleepEpisodes > 0) {
+                            sleepEpisodes--
+                            sleepChoice = sleepEpisodes
+                            if (sleepEpisodes == 0) {
+                                stopForSleep()
+                                return
+                            }
+                        }
                         if (hasNextEpisode() && s.autoNext && !upNextCancelled) {
                             advanceToNext()
                         } else {
@@ -834,6 +850,8 @@ class PlayerScreen(
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (!isCurrentMedia()) return
+                // 暂停、播完或离开页面后允许系统休眠。
+                root.keepScreenOn = screenShown && isPlaying
                 if (sourceStarted) danmu.onPlaybackState(isPlaying, player.currentPosition.coerceAtLeast(0L))
                 else danmu.invalidate()
                 resetProgressWatch()
@@ -1380,7 +1398,7 @@ class PlayerScreen(
                     val settings = nav.app.userStore.get().settings
                     val following = nextEpisode()
                     val enoughAhead = p.bufferedPosition >= durMs - 50L || p.bufferedPosition - posMs >= 10_000L * speed
-                    if (following != null && preparedNext != following && durSec - posSec <= 90.0 &&
+                    if (sleepEpisodes != 1 && settings.autoNext && !upNextCancelled && following != null && preparedNext != following && durSec - posSec <= 90.0 &&
                         monitoring && p.isPlaying && enoughAhead) {
                         preparedNext = following
                         preloadJob?.cancel()
@@ -1430,7 +1448,7 @@ class PlayerScreen(
                             (explicit.outro != null || (previousSec < end && posSec - end <= 3.0 && !upNextCancelled))) {
                             outroSkipped = true
                             openingSeek.clear()
-                            if (following != null && settings.autoNext && !upNextCancelled) {
+                            if (sleepEpisodes == 0 && following != null && settings.autoNext && !upNextCancelled) {
                                 advanceToNext()
                             } else {
                                 p.seekTo(durMs)
@@ -1439,7 +1457,7 @@ class PlayerScreen(
                             continue
                         }
                     }
-                    val up = Rules.upNextSeconds(posSec, end, hasNextEpisode(), settings.autoNext, upNextCancelled)
+                    val up = Rules.upNextSeconds(posSec, end, hasNextEpisode(), settings.autoNext, upNextCancelled || sleepEpisodes == 1)
                     if (up != null && panelMode == null && !picture.isOpen) {
                         val wasGone = upNextBox.visibility != View.VISIBLE
                         upNextBox.visibility = View.VISIBLE
@@ -1784,6 +1802,34 @@ class PlayerScreen(
         }
     }
 
+    // 时间型计划由播放页协程执行，退出页面会随 scope 一同取消。
+    private fun planSleep(choice: Int) {
+        sleepJob?.cancel()
+        sleepChoice = choice
+        sleepEpisodes = if (choice in 1..3) choice else 0
+        nav.toast(sleepOptions[choice])
+        if (choice < 4) return
+        val minutes = listOf(15, 30, 60, 90)[choice - 4]
+        sleepJob = scope.launch {
+            delay(minutes * 60_000L - 30_000L)
+            nav.toast("30 秒后停止播放，可重新设置定时")
+            delay(30_000L)
+            stopForSleep()
+        }
+    }
+
+    // 到点先禁止自动恢复，再暂停并持久化断点。
+    private fun stopForSleep() {
+        sleepChoice = 0
+        playRequested = false
+        exoPlayer?.pause()
+        root.keepScreenOn = false
+        hideUpNext(restoreFocus = false)
+        saveHistory()
+        showOverlay()
+        nav.toast("定时播放已结束")
+    }
+
     private fun openPanel(mode: Panel, anchor: View) {
         val title: String
         var count: Int
@@ -1857,6 +1903,13 @@ class PlayerScreen(
                 title = Copy.Player.QUALITY
                 label = { qualities[it].label }
                 pick = { changeQuality(qualities[it]) }
+            }
+            Panel.SLEEP -> {
+                count = sleepOptions.size
+                selected = sleepChoice
+                title = "定时关闭"
+                label = { sleepOptions[it] }
+                pick = ::planSleep
             }
             Panel.SPEED -> {
                 count = Constants.SPEEDS.size

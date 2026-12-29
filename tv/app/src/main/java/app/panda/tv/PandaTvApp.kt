@@ -61,7 +61,17 @@ class PandaTvApp : Application() {
         private set
 
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val historyLan by lazy { LanHistory(this, userStore::exchangeHistory) }
+    val historyPair by lazy { app.panda.tv.net.HistoryPair(this) }
+    private val historyLan by lazy { LanHistory(this, ::exchangeProgress) }
+
+    // 所有旧版和配对请求都经过同一入口，配对校验失败直接终止本次同步。
+    private fun exchangeProgress(raw: String?): String {
+        val code = historyPair.current()
+        val incoming = if (raw != null && code != null) historyPair.open(raw, code) else raw
+        val response = userStore.exchangeHistory(incoming, paired = code != null)
+        check(code == historyPair.current())
+        return if (code != null) historyPair.seal(response, code) else response
+    }
     @Volatile private var historyVisible = false
     private val historyLock = Any()
 

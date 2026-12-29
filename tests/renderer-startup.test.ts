@@ -64,7 +64,8 @@ it('cleans up both a completed startup and a destroyed player', async () => {
 
 it('keeps the current episode and resume position when playback exits before the end', () => {
   expect(playbackHistory('db-1', 3, 37.9, 120, true, 1)).toEqual({ id: 'db-1', episode: 3, position: 37, duration: 120, at: 1 })
-  expect(playbackHistory('db-1', 3, 119.9, 120, true, 1)).toEqual({ id: 'db-1', episode: 4, position: 0, duration: 0, at: 1 })
+  expect(playbackHistory('db-1', 3, 119.9, 120, true, 1)).toEqual({ id: 'db-1', episode: 3, position: 119, duration: 120, at: 1 })
+  expect(playbackHistory('db-1', 3, 120, 120, true, 1)).toEqual({ id: 'db-1', episode: 4, position: 0, duration: 0, at: 1 })
   expect(playbackHistory('db-1', 3, 5, 0, true)).toBeNull()
   expect(playbackProgress(50, 50, false)).toBeUndefined()
   expect(playbackProgress(50, 51, true)).toBeUndefined()

@@ -64,7 +64,9 @@ export function mobileUserStore(): PandaBridge['user'] {
     dispatch: action => run(async () => {
       const next = reduceUser(await load(), action)
       if (state === next) return parseUserState(JSON.stringify(next))
-      return persist(next, encoded => storageWrite(backupKey, saved ?? encoded))
+      // 先覆盖恢复备份，再提交主文件，任一步失败都不会报告清除成功。
+      const previous = action.type === 'history:purge' ? null : saved
+      return persist(next, encoded => storageWrite(backupKey, previous ?? encoded))
     }),
     subscribe: listener => {
       listeners.add(listener)

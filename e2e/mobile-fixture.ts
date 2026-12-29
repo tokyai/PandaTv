@@ -42,8 +42,9 @@ export async function mobileFixture(page: Page, platform: 'android' | 'ios' | 'i
     // WebKit can route same-origin blob URLs here. The browser owns their data.
     if (url.protocol === 'blob:') return route.continue()
     const path = url.pathname
-    // Only the fullscreen action needs to reach the real Android shell.
-    if (device && path === '/__panda/native/fullscreen' && request.method() === 'POST') {
+    // Rotation and system bar visibility are separate requests to the QA shell.
+    const displayAction = path === '/__panda/native/fullscreen' || path === '/__panda/native/presentation'
+    if (device && displayAction && request.method() === 'POST') {
       return route.continue({ headers: { ...request.headers(), 'x-panda-token': device.token } })
     }
     if (path === '/resources/play-sources.json' && failures.bundledManifest) return route.fulfill({ status: 404 })

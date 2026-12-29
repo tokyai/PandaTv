@@ -99,7 +99,7 @@ object Rules {
     }
 
     fun isFinished(position: Double, duration: Double): Boolean =
-        duration > 0.0 && position / duration > Constants.FINISHED_RATIO
+        duration > 0.0 && position >= duration
 
     fun isFinished(h: HistoryEntry): Boolean = isFinished(h.position, h.duration)
 
@@ -147,7 +147,7 @@ object Rules {
         return if (next != null && isFinished(position, duration)) {
             HistoryEntry(id, next, 0.0, 0.0, 0L, keys?.getOrNull(next - 1))
         } else {
-            HistoryEntry(id, episode, floor(position), duration, 0L, keys?.getOrNull(episode - 1))
+            HistoryEntry(id, episode, if (position >= duration) duration else floor(position), duration, 0L, keys?.getOrNull(episode - 1))
         }
     }
 

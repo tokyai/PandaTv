@@ -7,6 +7,7 @@ import android.content.res.Configuration
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.ApplicationInfo
+import android.graphics.Color
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
@@ -49,8 +50,17 @@ class MainActivity : Activity() {
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var webFullscreen = false
+    private var showStatus = false
+    private var showNavigation = false
+    private var autoPip = false
+    private val supportsPip get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+        packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE)
     private var webFullscreenLocked = false
     private var orientationBeforeFullscreen: Int? = null
+    private var statusColorBeforeFullscreen = Color.TRANSPARENT
+    private var navigationColorBeforeFullscreen = Color.TRANSPARENT
+    private var statusContrastBeforeFullscreen = false
+    private var navigationContrastBeforeFullscreen = false
     // Display rotation stalls the video surface on older phones and on Huawei
     // WebView 114 even with ample memory. Keep the portrait window on these phones.
     private enum class PlayerRotation { SYSTEM, INSTANT, ANIMATED }
@@ -116,6 +126,7 @@ class MainActivity : Activity() {
             context = applicationContext,
             rotatePlayerInPage = rotatePlayerInPage,
             animatePlayerRotation = playerRotation == PlayerRotation.ANIMATED,
+            supportsPip = supportsPip,
         )
         val dlna = Dlna()
         server.casting = MobileCasting({ discoverReceivers(dlna) }, dlna, server::prepareCast)
@@ -140,6 +151,8 @@ class MainActivity : Activity() {
             val bottom = (if (reverseLandscape) bars.top else bars.bottom) / density
             val left = (if (reverseLandscape) bars.right else bars.left) / density
             val right = (if (reverseLandscape) bars.left else bars.right) / density
+            // 同时提供状态栏展开时的高度，让播放器能在系统动画之前排好按钮。
+            val statusTop = insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.statusBars()).top / density
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom / density
             val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
             val insetsCss = String.format(
@@ -152,12 +165,14 @@ class MainActivity : Activity() {
                     "document.documentElement.style.setProperty('--android-sab','%.1fpx');" +
                     "document.documentElement.style.setProperty('--android-sal','%.1fpx');" +
                     "document.documentElement.style.setProperty('--android-sar','%.1fpx');" +
+                    "document.documentElement.style.setProperty('--android-status-top','%.1fpx');" +
                     "document.documentElement.style.setProperty('--android-ime','%.1fpx');" +
                     "}})",
                 top,
                 bottom,
                 left,
                 right,
+                statusTop,
                 ime,
             )
             if (insetsCss != lastInsetsCss) {
@@ -213,13 +228,13 @@ class MainActivity : Activity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && (webFullscreen || customView != null)) hideSystemBars()
+        if (hasFocus && (webFullscreen || customView != null)) updateSystemBars()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         if (webFullscreenLocked && !rotatePlayerInPage) updateFullscreenOrientation(newConfig.orientation)
-        if (webFullscreen || customView != null) hideSystemBars()
+        if (webFullscreen || customView != null) updateSystemBars()
     }
 
     override fun onDestroy() {
@@ -412,16 +427,21 @@ class MainActivity : Activity() {
                 if (filePathCallback == null) return false
                 fileChooserCallback?.onReceiveValue(null)
                 fileChooserCallback = filePathCallback
+                // WebView 可能把扩展名转换成 MIME 类型，也可能直接传递扩展名。
+                val accepts = fileChooserParams?.acceptTypes?.joinToString(",").orEmpty().lowercase()
+                val subtitles = listOf("subrip", "srt", "vtt", "ssa", ".ass", "x-ass").any { accepts.contains(it) }
+                val title = if (subtitles) "选择字幕文件" else "选择文件"
                 val picker = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
                     type = "*/*"
-                    putExtra(
-                        Intent.EXTRA_MIME_TYPES,
-                        arrayOf("text/javascript", "application/javascript", "application/x-javascript", "text/plain", "application/octet-stream"),
-                    )
+                    // 未识别的字幕扩展名可能只传 */*，交给网页按内容校验。
+                    if (accepts.contains("javascript") || accepts.contains(".js")) {
+                        putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("text/javascript", "application/javascript",
+                            "application/x-javascript", "text/plain", "application/octet-stream"))
+                    }
                 }
                 return try {
-                    startActivityForResult(Intent.createChooser(picker, "选择 JS 文件"), FILE_CHOOSER_REQUEST)
+                    startActivityForResult(Intent.createChooser(picker, title), FILE_CHOOSER_REQUEST)
                     true
                 } catch (_: Exception) {
                     fileChooserCallback = null
@@ -485,6 +505,21 @@ class MainActivity : Activity() {
                     checkNotNull(proxyServer) { "网盘服务不可用" }.saveCloudLogin(action.payload, credential)
                 }.also { it.show() }
             }
+            "presentation" -> {
+                // 常亮只覆盖正在播放的本机画面，退出播放时恢复系统亮度。
+                val playing = action.payload.get("playing")?.asBoolean == true
+                if (playing) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                autoPip = playing && action.payload.get("autoPip")?.asBoolean == true
+                showStatus = action.payload.get("status")?.asBoolean == true
+                showNavigation = action.payload.get("navigation")?.asBoolean == true
+                val brightness = action.payload.get("brightness")?.asFloat ?: -1f
+                if (brightness == -1f || brightness in 0.01f..1f) {
+                    window.attributes = window.attributes.apply { screenBrightness = brightness }
+                }
+                if (webFullscreen) updateSystemBars()
+            }
+            "pip" -> enterPlayerPip()
             "fullscreen" -> {
                 webFullscreen = action.payload.get("enabled")?.asBoolean ?: false
                 webFullscreenLocked = webFullscreen && action.payload.get("locked")?.asBoolean == true
@@ -534,21 +569,69 @@ class MainActivity : Activity() {
         }
         if (enabled == (previousOrientation != null)) return
 
+        // 只在进出全屏时切换背景，转屏、锁屏和控制栏显隐都不覆盖原来的窗口设置。
+        updateSystemBarBackgrounds(enabled)
         val controller = WindowInsetsControllerCompat(window, window.decorView)
         if (enabled) {
-            hideSystemBars(controller)
-            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            updateSystemBars(controller)
         } else if (previousOrientation != null) {
             orientationBeforeFullscreen = null
             if (requestedOrientation != previousOrientation) requestedOrientation = previousOrientation
             controller.show(WindowInsetsCompat.Type.systemBars())
-            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
 
-    private fun hideSystemBars(controller: WindowInsetsControllerCompat = WindowInsetsControllerCompat(window, window.decorView)) {
+    // 目标 SDK 34 的窗口仍由系统栏颜色决定视频能否透出来。
+    @Suppress("DEPRECATION")
+    private fun updateSystemBarBackgrounds(fullscreen: Boolean) {
+        // 记录实际主题颜色，退出后让普通页面恢复原样。
+        if (fullscreen) {
+            statusColorBeforeFullscreen = window.statusBarColor
+            navigationColorBeforeFullscreen = window.navigationBarColor
+        }
+        window.statusBarColor = if (fullscreen) Color.TRANSPARENT else statusColorBeforeFullscreen
+        window.navigationBarColor = if (fullscreen) Color.TRANSPARENT else navigationColorBeforeFullscreen
+
+        // Android 10 起可能自动给透明栏加深色底，尤其是三键导航。
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        if (fullscreen) {
+            statusContrastBeforeFullscreen = window.isStatusBarContrastEnforced
+            navigationContrastBeforeFullscreen = window.isNavigationBarContrastEnforced
+        }
+        window.isStatusBarContrastEnforced = !fullscreen && statusContrastBeforeFullscreen
+        window.isNavigationBarContrastEnforced = !fullscreen && navigationContrastBeforeFullscreen
+    }
+
+    // 退出到桌面时只由正在播放且选择自动小窗的播放器触发。
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (autoPip) enterPlayerPip()
+    }
+
+    private fun enterPlayerPip() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || !supportsPip || isInPictureInPictureMode) return
+        val params = android.app.PictureInPictureParams.Builder()
+            .setAspectRatio(android.util.Rational(16, 9))
+            .build()
+        val entered = try { enterPictureInPictureMode(params) } catch (_: IllegalStateException) { false }
+        if (!entered) Toast.makeText(this, "请在系统设置中允许画中画", Toast.LENGTH_SHORT).show()
+    }
+
+    // 同一个 WebView 切换显示模式，不重新加载媒体。
+    override fun onPictureInPictureModeChanged(inPip: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(inPip, newConfig)
+        evaluateJavascript("document.documentElement.toggleAttribute('data-system-pip', $inPip)", null)
+        if (!inPip && webFullscreen) updateSystemBars()
+    }
+
+    private fun updateSystemBars(controller: WindowInsetsControllerCompat = WindowInsetsControllerCompat(window, window.decorView)) {
         controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        controller.hide(WindowInsetsCompat.Type.systemBars())
+        // 页面自行旋转时，系统栏在物理竖屏侧边，改由播放器绘制信息。
+        val nativeRotation = !rotatePlayerInPage && webFullscreen
+        if (nativeRotation && showStatus) controller.show(WindowInsetsCompat.Type.statusBars())
+        else controller.hide(WindowInsetsCompat.Type.statusBars())
+        if (nativeRotation && showNavigation) controller.show(WindowInsetsCompat.Type.navigationBars())
+        else controller.hide(WindowInsetsCompat.Type.navigationBars())
     }
 
     private fun openExternalUrl(url: String) {

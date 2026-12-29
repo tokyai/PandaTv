@@ -9,6 +9,7 @@ import { extra } from '../copy.extra'
 import { dataAttr, EmptyState, ErrorState, Icon, IconButton, Spinner, Tip, TooltipProvider } from './components'
 import { errorText, UiProvider, useNotify, useRemote, UserProvider, useUser, useWindowControlsContainer } from './state'
 import { back, go, handleBack, onRouteLeave, searchPath, searchTerm, submitSearch, useBackHandler, useRoute } from './router'
+import { PlaybackSession } from './PlaybackSession'
 import { pageMemory, pageMemoryKey } from './page-memory'
 import { ChannelPage, DetailPage, HomePage, LibraryPage, mediaTypes, PersonPage, MobileWatchPage, RecoveryPage, SearchPage, SettingsPage } from './pages'
 import { isMobilePlatform, useDeviceLayout, type FormFactor } from './device'
@@ -400,6 +401,20 @@ function AppContent() {
   const playing = route.path.match(/^\/play\/([^/]+)(?:\/(\d+))?$/)
   const detailing = route.path.match(/^\/detail\/([^/]+)$/)
   const mobileWatch = mobile && Boolean(playing || detailing)
+  const [floating, setFloating] = useState<{ path: string; id: string; episode: number; issue?: string }>()
+  const watchId = playing?.[1] ?? detailing?.[1]
+  const watchEpisode = Number(playing?.[2]) || 0
+  const issue = route.query.get('issue') ?? undefined
+  const background = mobile && !mobileWatch && floating
+  useEffect(() => {
+    if (mobileWatch) setFloating(undefined)
+  }, [route.key, mobileWatch])
+  const floatVideo = async () => {
+    if (!mobileWatch || !watchId) return
+    await window.panda.window.fullscreen(false)
+    setFloating({ path: location.hash.slice(1), id: watchId, episode: watchEpisode, issue })
+    go('/')
+  }
   // The root transform, player controls and gesture coordinates must switch together.
   const rotatePlayerInPage = isPhone && window.panda.window.rotatePlayerInPage
   const fullscreenView = useFullscreenLayout(windowState.fullscreen, mobileWatch && !rotatePlayerInPage ? undefined : windowState.fullscreen)
@@ -495,13 +510,7 @@ function AppContent() {
   let page: ReactNode
   if (user.error) page = <RecoveryPage error={user.error} />
   else if (!user.ready) page = <main className="page"><Spinner /></main>
-  else if (mobileWatch) {
-    const watchId = playing ? playing[1] : detailing![1]
-    const watchEpisode = playing ? (Number(playing[2]) || 0) : 0
-    const watchKey = playing ? (route.query.get('issue') ?? undefined) : undefined
-    page = <MobileWatchPage key={`${playing ? 'play' : 'detail'}:${watchId}`} id={watchId} initialEpisode={watchEpisode} initialKey={watchKey}
-      tablet={formFactor === 'tablet'} startFullscreen={Boolean(playing)} fullscreen={windowState.fullscreen} fullscreenView={fullscreenView} />
-  }
+  else if (mobileWatch) page = null
   else if (playing) page = <Suspense fallback={<main className="player" aria-busy="true" data-waiting="">
     <header className="player__top"><IconButton name="arrow-left" className="icon-btn--lg" label={t.action.back} onClick={() => back('/detail/' + playing[1])} /></header>
     <div className="player__center"><span className="spinner" role="status" aria-label={extra.loading} /></div>
@@ -515,11 +524,21 @@ function AppContent() {
   else if (route.path === '/settings') page = <SettingsPage tablet={formFactor === 'tablet'} />
   else page = <main className="page"><EmptyState text={extra.pageNotFound}><a className="btn" href="#/">{t.nav.home}</a></EmptyState></main>
   const fullStage = (Boolean(playing) || mobileWatch) && user.ready && !user.error
+  const activeId = background ? background.id : watchId
+  const startFullscreen = background ? background.path.startsWith('/play/') : Boolean(playing)
+  const showPlayer = (fullStage || background) && activeId && user.ready && !user.error
   return <div className="app" data-platform={platform} data-mobile={dataAttr(mobile)} data-form-factor={formFactor}
     data-fullscreen={dataAttr(appFullscreen)} data-topbar={hidePhoneTopbar ? 'none' : showTabs ? 'tabs' : undefined}>
     {formFactor === 'tablet' && !mobileWatch && <TabletRail path={route.path} />}
     {!playing && !mobileWatch && !hidePhoneTopbar && <Topbar path={route.path} query={searchQuery} routeKey={route.key} scrolled={scrolled} hidden={showTabs && !phoneSearchActive && topbarHidden} formFactor={formFactor} onSearchOpenChange={setPhoneSearchOpen} />}
-    {fullStage ? page : <PageScroll pageKey={scrollKey} onScroll={handlePageScroll}>{page}</PageScroll>}
+    {showPlayer && <PlaybackSession key={activeId} floating={Boolean(background)} floatVideo={mobile ? floatVideo : undefined}
+      restore={() => { if (background) go(background.path) }} close={() => setFloating(undefined)}>
+      {mobile ? <MobileWatchPage key={startFullscreen ? 'play' : 'detail'} id={activeId}
+        initialEpisode={background ? background.episode : watchEpisode} initialKey={background ? background.issue : issue}
+        tablet={formFactor === 'tablet'} startFullscreen={startFullscreen} fullscreen={windowState.fullscreen} fullscreenView={fullscreenView} />
+        : page}
+    </PlaybackSession>}
+    {!fullStage && <PageScroll pageKey={scrollKey} onScroll={handlePageScroll}>{page}</PageScroll>}
     {showBottomNav && <BottomNav path={route.path} hidden={phoneSearchOpen} />}
     {!mobile && platform !== 'darwin' && <WindowControls state={windowState} />}
   </div>

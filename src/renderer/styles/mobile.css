@@ -42,6 +42,7 @@
     --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
     /* The host provides system bars in dp. Keep their physical size at any initial scale. */
     --native-top: calc(var(--android-sat, 0px) / var(--viewport-scale, 1));
+    --native-status-top: calc(var(--android-status-top, 0px) / var(--viewport-scale, 1));
     --native-bottom: calc(var(--android-sab, 0px) / var(--viewport-scale, 1));
     --native-left: calc(var(--android-sal, 0px) / var(--viewport-scale, 1));
     --native-right: calc(var(--android-sar, 0px) / var(--viewport-scale, 1));
@@ -2379,11 +2380,15 @@
   }
 
   .app[data-mobile][data-form-factor='phone'] .mobile-watch__player {
-    --sat: 0px;
     position: relative;
     width: 100%;
     aspect-ratio: 16 / 9;
     background: #000;
+  }
+
+  /* 内嵌时外层已避开状态栏。全屏时视频铺满窗口，只有控件使用安全区。 */
+  .app[data-mobile][data-form-factor='phone'] .mobile-watch:not([data-fullscreen-view]) .mobile-watch__player {
+    --sat: 0px;
   }
 
   .app[data-mobile][data-form-factor='phone'] .mobile-watch[data-fullscreen-view] .mobile-watch__stage {
@@ -3570,6 +3575,13 @@
     height: 36px;
   }
 
+  @media (orientation: landscape) {
+    /* 跟随控制栏时，系统回报可见高度会晚几帧。只给原生横屏的控件预留位置。 */
+    .app[data-mobile][data-platform='android'] .player[data-status-bar='controls'] {
+      --sat: max(env(safe-area-inset-top, 0px), var(--native-top), var(--native-status-top));
+    }
+  }
+
   .app[data-mobile] .player__top {
     height: calc(56px + var(--sat));
     padding-top: var(--sat);
@@ -4417,7 +4429,7 @@
   }
 
   .app[data-mobile][data-platform='android'] .mobile-watch .player:not([data-mini]) .player__top {
-    background: linear-gradient(rgb(0 0 0 / 0.76), transparent);
+    background: linear-gradient(rgb(0 0 0 / 0.56) var(--sat), transparent);
   }
 
   .app[data-mobile][data-platform='android'] .mobile-watch .player:not([data-mini]) .player__bottom {
@@ -4427,6 +4439,11 @@
   .app[data-mobile][data-form-factor='phone'] .player[data-embedded]:not([data-mini]) .player__top {
     height: calc(50px + var(--sat));
     padding: var(--sat) max(var(--sp-4), var(--sar)) 0 max(var(--sp-3), var(--sal));
+  }
+
+  /* 让滚动提示避开上方按钮、刘海和横屏时的侧边导航键。 */
+  .app[data-mobile][data-form-factor='phone'] .player[data-embedded]:not([data-mini]) .player__source-notice {
+    inset: clamp(calc(52px + var(--sat)), 16%, 104px) var(--sar) auto var(--sal);
   }
 
   .app[data-mobile][data-form-factor='phone'] .player[data-embedded]:not([data-mini]) .player__bottom {
@@ -4574,8 +4591,6 @@
   }
 
   .app[data-mobile][data-form-factor='phone'] .danmu-pop[data-embedded][data-fullscreen] {
-    /* Portaled to .app, so the stale Android status-bar inset must be cleared here too. */
-    --sat: 0px;
     position: fixed;
     top: 0;
     right: 0;
@@ -4584,7 +4599,7 @@
     z-index: var(--z-popover);
     width: min(360px, 54vw);
     max-height: none;
-    padding: var(--sp-3) max(var(--sp-4), var(--sar)) max(22px, calc(var(--sab) + 14px)) var(--sp-4);
+    padding: calc(var(--sat) + var(--sp-3)) max(var(--sp-4), var(--sar)) max(22px, calc(var(--sab) + 14px)) var(--sp-4);
     background: rgb(var(--ink-rgb) / 0.94);
     border: none;
     border-left: 1px solid var(--c-line-2);

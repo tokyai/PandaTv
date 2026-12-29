@@ -1,0 +1,124 @@
+@layer pages {
+  .offline-library p { font-size: 13px; line-height: 1.6; opacity: .75; }
+  .offline-library video { width: 100%; max-height: 55vh; background: black; margin-block: 10px; }
+  .offline-library .setrow { flex-wrap: wrap; height: auto; gap: 8px; padding-block: 12px; }
+  .offline-library .setrow__label { white-space: normal; overflow-wrap: anywhere; }
+  .library-folders { margin: 0 0 18px; }
+  .pairing, .collection-edit { margin: 8px 0 14px; font-size: 13px; }
+  .pairing p, .collection-edit p { margin: 8px 0; color: var(--c-accent); overflow-wrap: anywhere; }
+  .pairing code { user-select: all; letter-spacing: 1px; color: var(--c-accent); }
+  .collection-edit summary { cursor: pointer; color: var(--c-accent); margin-bottom: 6px; }
+  .collection-edit .play-options input { width: 100%; }
+  .watch-session { display: contents; }
+  .play-scrim {
+    position: absolute;
+    inset: 0;
+    z-index: var(--z-panel);
+    display: flex;
+    justify-content: flex-end;
+    background: rgb(0 0 0 / 42%);
+    -webkit-app-region: no-drag;
+  }
+  .play-tools {
+    width: min(400px, 100%);
+    overflow-y: auto;
+    background: rgb(22 24 30 / 97%);
+    color: #fafafa;
+    padding: 0 18px 20px;
+    font-size: 14px;
+    line-height: 1.6;
+    outline: none;
+    overscroll-behavior: contain;
+  }
+  .play-tools header {
+    display: flex;
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 0;
+    background: #16181e;
+    font-size: 17px;
+  }
+  .play-tools section { border-top: 1px solid #373943; padding-top: 12px; margin-top: 16px; }
+  .play-tools h3 { font-weight: 600; margin-bottom: 8px; font-size: 14px; }
+  .play-tools small, .play-tools p { color: #b4b8c6; font-size: 12px; font-weight: 400; }
+  .play-options { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .play-options button, .play-file, .play-options input:not(.sr-only), .play-options select, .play-choice {
+    min-height: 36px;
+    padding: 6px 12px;
+    border-radius: 8px;
+    color: inherit;
+    font-size: 13px;
+    font-family: inherit;
+    background: #30333e;
+    border: 1px solid transparent;
+    cursor: pointer;
+    max-width: 100%;
+    color-scheme: dark;
+  }
+  .play-choice { max-width: 55%; color: #eee; }
+  .play-options input[type=number] { width: 74px; padding: 4px; }
+  .play-options button[aria-pressed=true], .play-options button:hover, .play-file:hover { background: #38594f; color: #aeffde; }
+  .play-options button:focus-visible, .play-file:focus-within { outline: 2px solid currentColor; }
+  .player__top .icon-btn { -webkit-app-region: no-drag; }
+  .watch-session[data-compact] .player__top { height: 42px; -webkit-app-region: drag; }
+  .watch-session[data-compact] .player__bar > .player__group:last-child,
+  .watch-session[data-compact] .player__volume, .watch-session[data-compact] .player__ep { display: none; }
+  .watch-session[data-compact] .player__bottom { padding: 0 12px 6px; }
+  .app[data-mobile] .play-tools { padding: 0 max(var(--sar), 14px) max(var(--sab), 14px) max(var(--sal), 14px); }
+  .app[data-mobile] .player:not([data-mini]) .play-tools header { padding-top: max(var(--sat), 8px); }
+  .app[data-mobile] .player[data-mini] .play-tools { width: 100%; }
+  .app[data-mobile] .watch-float {
+    position: fixed;
+    z-index: var(--z-panel);
+    width: min(56vw, 360px);
+    aspect-ratio: 16 / 9;
+    bottom: 90px;
+    right: 12px;
+    border-radius: 12px;
+    box-shadow: 0 6px 22px rgb(0 0 0 / 45%);
+    overflow: hidden;
+    background: black;
+  }
+  .app[data-mobile] .watch-float :is(.mobile-watch, .mobile-watch__stage, .mobile-watch__player),
+  :root[data-system-pip] .app[data-mobile] :is(.mobile-watch, .mobile-watch__stage, .mobile-watch__player) {
+    display: block !important;
+    position: absolute !important;
+    inset: 0 !important;
+    width: 100% !important;
+    height: 100% !important;
+    min-height: 0 !important;
+    padding: 0 !important;
+    transform: none !important;
+    border-radius: 0 !important;
+    animation: none !important;
+  }
+  .app[data-mobile] .watch-float :is(.mobile-watch__info, .mobile-watch__ambient, .player > :not(video, .float-toggle)),
+  :root[data-system-pip] .app[data-mobile] :is(.mobile-watch__info, .mobile-watch__ambient, .player > :not(video), .watch-float__controls, .topbar, .bottom-nav) {
+    display: none !important;
+  }
+  :root[data-system-pip] .app[data-mobile] .watch-float { inset: 0 !important; width: 100%; height: 100%; border-radius: 0; }
+  :root[data-system-pip] .app[data-mobile] .player__video { transform: none !important; object-fit: contain !important; }
+  .app[data-mobile] .watch-float__controls {
+    position: absolute;
+    inset: 0 0 auto;
+    z-index: 2;
+    display: flex;
+    justify-content: space-between;
+    background: linear-gradient(#0009, transparent);
+    touch-action: none;
+  }
+  .app[data-mobile] .float-toggle {
+    position: absolute;
+    left: 8px;
+    bottom: 6px;
+    width: 38px;
+    height: 38px;
+    color: white;
+    border-radius: 50%;
+    background: #0009;
+  }
+  :is(.ep,.eplist__item)[data-started]:not([data-current]) { box-shadow: inset 0 -2px var(--c-accent); }
+}

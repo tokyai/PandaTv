@@ -1,6 +1,7 @@
 import type { HistoryEntry, UserState } from '../contract/types'
 import type { StateAction } from './api'
 import { catalogueIdentity } from './playback-rules'
+import { openPairedHistory, sealPairedHistory } from './paired-history'
 import { latestHistoryTime } from './user-state'
 
 export type SyncResult = { synced: number; failed: number }
@@ -8,10 +9,10 @@ export type HistoryExchange = (incoming?: string) => Promise<string>
 export const HISTORY_MAX_BYTES = 3 * 1024 * 1024
 const utf8 = new TextEncoder()
 
-function encodeHistory(rows: HistoryEntry[], known: Set<string>) {
+function encodeHistory(rows: HistoryEntry[], known: Set<string>, limit: number) {
   // Reserve all progress first. Valid IDs, episode keys and numbers are ASCII.
   const encoded = rows.map(({ catalogue, ...progress }) => JSON.stringify(progress))
-  let remaining = HISTORY_MAX_BYTES - 2 - Math.max(0, rows.length - 1)
+  let remaining = limit - 2 - Math.max(0, rows.length - 1)
   for (const row of encoded) remaining -= row.length
   if (remaining < 0) throw new Error('SYNC_SIZE')
   // Newest first within each group. Echo titles the peer supplied only with spare room.
@@ -35,18 +36,22 @@ export function historyExchange(
   get: () => Promise<UserState> | UserState,
   dispatch: (action: StateAction) => Promise<UserState>,
   cachedListing?: (id: string) => Promise<unknown>,
+  readPair?: () => Promise<string | null>,
 ): HistoryExchange {
   return async incoming => {
-    let snapshot: UserState
+    let snapshot = await get()
+    if (!snapshot.settings.lanHistory || snapshot.settings.privateMode) throw new Error('SYNC_DISABLED')
+    const paired = Boolean(snapshot.settings.pairedOnly)
+    const code = paired ? await readPair?.() : undefined
+    if (paired && !code) throw new Error('PAIR_REQUIRED')
     const known = new Set<string>()
-    if (incoming === undefined) snapshot = await get()
-    else {
+    if (incoming !== undefined) {
       if (!incoming || incoming.length > HISTORY_MAX_BYTES || utf8.encode(incoming).byteLength > HISTORY_MAX_BYTES) {
         throw new Error('INVALID_INPUT')
       }
-      const entries: unknown = JSON.parse(incoming)
+      const entries: unknown = JSON.parse(code ? await openPairedHistory(incoming, code) : incoming)
       if (!Array.isArray(entries)) throw new Error('INVALID_INPUT')
-      snapshot = await dispatch({ type: 'history:merge', entries })
+      snapshot = await dispatch({ type: 'history:merge', entries, paired })
       for (const entry of entries) if (entry.catalogue) known.add(entry.id)
     }
     if (!snapshot.settings.lanHistory) throw new Error('SYNC_DISABLED')
@@ -63,6 +68,13 @@ export function historyExchange(
         row.catalogue = catalogueIdentity(row.id, await cachedListing(row.id).catch(() => undefined))
       }))
     }
-    return encodeHistory(rows, known)
+    const limit = code ? Math.floor(HISTORY_MAX_BYTES * 0.75) - 256 : HISTORY_MAX_BYTES
+    const body = encodeHistory(rows, known, limit)
+    const result = code ? await sealPairedHistory(body, code) : body
+    // 缓存查询和封装都可能异步等待，发送前最后一次核对授权。
+    if (code && code !== await readPair?.()) throw new Error('PAIR_CHANGED')
+    const live = (await get()).settings
+    if (!live.lanHistory || live.privateMode || Boolean(live.pairedOnly) !== paired) throw new Error('SYNC_DISABLED')
+    return result
   }
 }

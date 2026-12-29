@@ -1,12 +1,11 @@
 import { useEffect, useRef, useState, type PointerEvent, type RefObject } from 'react'
-import { SPEEDS } from '../contract/constants'
+import { SEEK_STEP_SECONDS } from '../contract/constants'
 import { isPlayerRotated } from './player-coordinates'
 import { clampVideoZoom, coverZoomFor, MIN_VIDEO_ZOOM, resolvePinchScale, type PinchTarget } from './video-frame'
 
 const HOLD_MS = 400
 const MOVE_THRESHOLD = 12
 const DOUBLE_TAP_MS = 280
-const HOLD_RATE = SPEEDS[SPEEDS.length - 1]
 const MIN_PINCH_DISTANCE = 20
 const PINCH_ACTIVATION_DELTA = 8
 
@@ -27,6 +26,8 @@ type Contact = {
   hold?: ReturnType<typeof setTimeout>
   restoreRate?: number
   restoreDefaultRate?: number
+  vertical?: 'brightness' | 'volume'
+  level?: number
   target?: number
 }
 
@@ -46,6 +47,10 @@ export type SwipePreview = { position: number; delta: number }
 type Options = {
   video: RefObject<HTMLVideoElement | null>
   enabled: boolean
+  holdRate: number
+  volume: number
+  brightness: number
+  onLevel(kind: 'brightness' | 'volume', value: number): void
   idle: boolean
   zoomEnabled?: boolean
   currentZoom?: () => number
@@ -60,7 +65,7 @@ type Options = {
 
 export function usePlayerGestures({
   video,
-  enabled,
+  enabled, holdRate, volume, brightness, onLevel,
   idle,
   zoomEnabled = false,
   currentZoom,
@@ -134,8 +139,8 @@ export function usePlayerGestures({
       if (contact.current?.restoreRate === undefined) cancel()
     }
     const onRateChange = () => {
-      if (contact.current?.restoreRate !== undefined && !element.paused && !element.ended && element.playbackRate !== HOLD_RATE) {
-        element.playbackRate = HOLD_RATE
+      if (contact.current?.restoreRate !== undefined && !element.paused && !element.ended && element.playbackRate !== holdRate) {
+        element.playbackRate = holdRate
       }
     }
     const suppressCallout = (event: TouchEvent) => {
@@ -162,7 +167,7 @@ export function usePlayerGestures({
       element.removeEventListener('pause', onPause)
       element.removeEventListener('emptied', cancel)
     }
-  }, [enabled, video])
+  }, [enabled, video, holdRate])
 
   const onPointerDown = (event: PointerEvent<HTMLVideoElement>) => {
     if (!enabled || (event.pointerType === 'mouse' && event.button !== 0)) return
@@ -203,15 +208,15 @@ export function usePlayerGestures({
     }
     contact.current = current
     element.setPointerCapture(event.pointerId)
-    if (element.paused || element.playbackRate >= HOLD_RATE) return
+    if (element.paused || element.playbackRate >= holdRate) return
     current.hold = setTimeout(() => {
       if (contact.current !== current || element.paused || element.ended || element.seeking || element.readyState < 2) return
       lastTap.current = undefined
       // Only override the live element. Saved speed and adaptive speed stay independent.
       current.restoreRate = element.playbackRate
       current.restoreDefaultRate = element.defaultPlaybackRate
-      element.defaultPlaybackRate = HOLD_RATE
-      element.playbackRate = HOLD_RATE
+      element.defaultPlaybackRate = holdRate
+      element.playbackRate = holdRate
       setBoosting(true)
     }, HOLD_MS)
   }
@@ -249,11 +254,22 @@ export function usePlayerGestures({
     if (current.restoreRate !== undefined) return
     const dx = current.rotated ? y - current.y : x - current.x
     const dy = current.rotated ? current.x - x : y - current.y
-    if (current.target === undefined) {
+    if (!current.vertical && current.target === undefined) {
       if (Math.max(Math.abs(dx), Math.abs(dy)) < MOVE_THRESHOLD) return
-      if (Math.abs(dx) < Math.abs(dy) * 1.4 || !Number.isFinite(element.duration) || element.duration <= 0) return cancel()
       clearTimeout(current.hold)
       lastTap.current = undefined
+      if (Math.abs(dy) > Math.abs(dx) * 1.4) {
+        const ratio = current.rotated ? (current.y - bounds.top) / bounds.height : (current.x - bounds.left) / bounds.width
+        current.vertical = ratio < 0.5 ? 'brightness' : 'volume'
+        current.level = current.vertical === 'volume' ? volume : brightness
+      } else if (Math.abs(dx) < Math.abs(dy) * 1.4 || !Number.isFinite(element.duration) || element.duration <= 0) return cancel()
+    }
+    if (current.vertical) {
+      const height = current.rotated ? bounds.width : bounds.height
+      const minimum = current.vertical === 'volume' ? 0 : 0.05
+      const value = Math.min(1, Math.max(minimum, (current.level ?? 0) - dy / height))
+      onLevel(current.vertical, Math.round(value * 100) / 100)
+      return
     }
     // A full swipe covers at most two minutes, and never more than the clip itself.
     const width = current.rotated ? bounds.height : bounds.width
@@ -279,7 +295,7 @@ export function usePlayerGestures({
     const previous = lastTap.current
     cancelSingleContact()
     if (Date.now() < pinchSuppressUntil.current) return
-    if (!enabled || current.restoreRate !== undefined) return
+    if (!enabled || current.vertical || current.restoreRate !== undefined) return
     if (current.target !== undefined) {
       if (current.target !== current.start) onSeek(current.target)
       return
@@ -287,7 +303,12 @@ export function usePlayerGestures({
     const now = Date.now()
     if (now - current.time >= HOLD_MS) return
     if (previous && isDoubleTap(previous, current.x, current.y, now)) {
-      onToggle()
+      const { bounds, x, y, rotated, element } = current
+      const ratio = rotated ? (y - bounds.top) / bounds.height : (x - bounds.left) / bounds.width
+      if (!Number.isFinite(element.duration)) return
+      if (ratio < 0.3) onSeek(Math.max(0, current.start - SEEK_STEP_SECONDS))
+      else if (ratio > 0.7) onSeek(Math.min(element.duration, current.start + SEEK_STEP_SECONDS))
+      else onToggle()
       return
     }
     // Give the first tap immediate feedback. A second tap toggles playback and wakes the controls.
@@ -298,7 +319,7 @@ export function usePlayerGestures({
 
   return {
     boosting,
-    zooming, holdRate: HOLD_RATE,
+    zooming, holdRate,
     handlers: {
       onPointerDown, onPointerMove, onPointerUp, onPointerCancel: cancel,
       onLostPointerCapture: () => { if (contact.current && !pinch.current) cancelSingleContact() },

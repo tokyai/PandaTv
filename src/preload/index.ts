@@ -12,6 +12,11 @@ function subscribe<T>(channel: string, callback: (value: T) => void): () => void
 }
 let searchRequest = 0
 const bridge: PandaBridge = {
+  offline: {
+    list: () => call('offline.list'), save: (title, url) => call('offline.save', title, url),
+    remove: key => call('offline.remove', key), cancel: () => call('offline.cancel'),
+  },
+  pairing: { fingerprint: () => call('history.pairId'), replace: code => call('history.replacePair', code) },
   syncHistory: () => call('history.sync'),
   routes: {
     get: () => call('routes.get'),
@@ -73,7 +78,7 @@ const bridge: PandaBridge = {
     get: () => call('user.get'), dispatch: action => call('user.dispatch', action), subscribe: callback => subscribe('panda:user', callback),
     recovery: () => call('user.recovery'), recover: restoreBackup => call('user.recover', restoreBackup), exportRecovery: () => call('user.exportRecovery')
   },
-  window: { minimize: () => call('window.minimize'), maximize: () => call('window.maximize'), close: () => call('window.close'), fullscreen: value => call('window.fullscreen', value), getState: () => call('window.state'), subscribe: callback => subscribe('panda:window', callback) },
+  window: { setMini: enabled => call('window.mini', enabled), setOnTop: enabled => call('window.onTop', enabled), minimize: () => call('window.minimize'), maximize: () => call('window.maximize'), close: () => call('window.close'), fullscreen: value => call('window.fullscreen', value), getState: () => call('window.state'), subscribe: callback => subscribe('panda:window', callback) },
   app: {
     platform: desktopPlatform,
     info: () => call('app.info'), checkUpdate: () => call('app.checkUpdate'), downloadUpdate: () => call('app.downloadUpdate'),

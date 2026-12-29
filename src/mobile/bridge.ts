@@ -6,13 +6,14 @@ import type { DrpyRoutes } from '../shared/drpy-routes'
 import { CombinedPlaybackRoutes } from '../shared/playback-routes'
 import { MobileDoubanService } from './douban'
 import type { FindCredits } from '../main/data/filmography'
-import { loadNativeConfig, nativeAction } from './native-bridge'
+import { offlineCache } from '../shared/offline'
+import { loadNativeConfig, nativeAction, storageRead, storageWrite } from './native-bridge'
 import { createMobileWindow, installAndroidInsets } from './window'
 import type { MobilePlaybackService } from './playback'
 import { createMobileUpdater } from './updates'
 import { mobileUserStore } from './user-store'
 import { restoreFavoriteListings, savedListing } from '../shared/user-state'
-import { mobileHistorySync } from './lan-history'
+import { mobileHistorySync, pairing } from './lan-history'
 import { playbackMetrics } from '../shared/playback-metrics'
 
 export async function installMobileBridge(): Promise<PandaBridge> {
@@ -71,6 +72,8 @@ export async function installMobileBridge(): Promise<PandaBridge> {
     window.addEventListener('pagehide', flushBeforeClose)
   }
 
+  // 快速收放控制栏时，最后一次请求必须最后生效。
+  let presentation = Promise.resolve()
   const bridge: PandaBridge = {
     cast: mobileCast(cfg),
     routes: cfg.platform === 'android' ? {
@@ -189,6 +192,11 @@ export async function installMobileBridge(): Promise<PandaBridge> {
     user,
     window: {
       ...createMobileWindow(cfg.platform, payload => nativeAction('fullscreen', payload)),
+      setPresentation: state => {
+        presentation = presentation.catch(() => {}).then(() => nativeAction('presentation', state))
+        return presentation
+      },
+      enterPip: cfg.supportsPip ? () => nativeAction('pip', {}) : undefined,
       rotatePlayerInPage: cfg.platform === 'android' && cfg.rotatePlayerInPage === true,
       animatePlayerRotation: cfg.platform === 'android' && cfg.animatePlayerRotation === true,
     },
@@ -219,6 +227,27 @@ export async function installMobileBridge(): Promise<PandaBridge> {
   }
 
   window.panda = bridge
+  if (cfg.token) {
+    const local = (key: string) => cfg.origin + '/__panda/offline/' + cfg.token + '/' + key + '.mp4'
+    const write = async (key: string, bytes?: Uint8Array<ArrayBuffer>) => {
+      const response = await fetch(local(key), {
+        method: bytes ? 'PUT' : 'DELETE', headers: { 'X-Panda-Token': cfg.token }, body: bytes,
+      })
+      if (!response.ok) throw new Error('STORAGE')
+    }
+    bridge.offline = offlineCache({
+      load: () => storageRead('offline-index'), store: value => storageWrite('offline-index', value),
+      allowed: url => url.startsWith(cfg.origin + '/__panda/seg/' + cfg.token + '?'),
+      url: local, append: write, remove: key => write(key),
+    })
+  }
+  if (cfg.token) bridge.pairing = {
+    fingerprint: pairing.fingerprint,
+    replace: async code => {
+      if ((await user.get()).settings.lanHistory) throw new Error('SYNC_ACTIVE')
+      await pairing.replace(code)
+    },
+  }
   if (cfg.token) bridge.syncHistory = mobileHistorySync(cfg, bridge.user, id => douban.cachedListing(id))
   return bridge
 }

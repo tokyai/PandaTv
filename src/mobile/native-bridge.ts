@@ -14,6 +14,7 @@ export interface NativeHostConfig {
   fixturePort?: number
   rotatePlayerInPage?: boolean
   animatePlayerRotation?: boolean
+  supportsPip?: boolean
 }
 
 declare global {
@@ -46,6 +47,7 @@ export async function loadNativeConfig(): Promise<NativeHostConfig> {
       fixturePort: injected.fixturePort,
       rotatePlayerInPage: injected.rotatePlayerInPage,
       animatePlayerRotation: injected.animatePlayerRotation,
+      supportsPip: injected.supportsPip,
     }
     return cachedConfig
   }
@@ -63,6 +65,7 @@ export async function loadNativeConfig(): Promise<NativeHostConfig> {
           fixturePort: parsed.fixturePort,
           rotatePlayerInPage: parsed.rotatePlayerInPage,
           animatePlayerRotation: parsed.animatePlayerRotation,
+          supportsPip: parsed.supportsPip,
         }
         return cachedConfig
       }
@@ -275,7 +278,7 @@ export async function storageWrite(key: string, value: string): Promise<void> {
   if (!res.ok) throw new Error(`Storage write failed (${res.status})`)
 }
 
-export async function nativeAction(name: 'fullscreen' | 'open-url', payload: Record<string, unknown>): Promise<void> {
+export async function nativeAction(name: 'fullscreen' | 'open-url' | 'presentation' | 'pip', payload: Record<string, unknown>): Promise<void> {
   const cfg = getNativeConfigSync()
   if (!cfg.token) {
     if (name === 'open-url' && typeof payload.url === 'string') window.open(payload.url, '_blank', 'noopener,noreferrer')
@@ -293,9 +296,9 @@ export async function nativeAction(name: 'fullscreen' | 'open-url', payload: Rec
       body: JSON.stringify(payload),
       signal: controller.signal,
     })
-    if (!response.ok && name === 'fullscreen') throw new Error(extra.fullscreenFailed)
+    if (!response.ok && name !== 'open-url') throw new Error(extra.fullscreenFailed)
   } catch (error) {
-    if (name === 'fullscreen') throw error
+    if (name !== 'open-url') throw error
   } finally {
     clearTimeout(timer)
   }

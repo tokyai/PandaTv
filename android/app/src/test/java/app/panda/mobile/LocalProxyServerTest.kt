@@ -66,6 +66,37 @@ class LocalProxyServerTest {
     }
 
     @Test
+    fun offlineFilesRequireSessionAndStreamOnlyTheRequestedBytes() {
+        // 用两个分块验证追加、读取、越界和删除，全部写入测试临时目录。
+        val path = "/__panda/offline/$testKey/" + "a".repeat(32) + ".mp4"
+        assertEquals(401, request("PUT", path, null, "abc").first)
+        assertEquals(401, request("GET", path.replace(testKey, "other")).first)
+        assertEquals(400, request("PUT", path + ".json", testKey, "abc").first)
+        assertEquals(413, rawRequest(storagePutHead(path, 512 * 1024L + 1)).first)
+        assertEquals(204, request("PUT", path, testKey, "abc").first)
+        assertEquals(204, request("PUT", path, testKey, "def").first)
+        assertEquals(200 to "abcdef", request("GET", path))
+        assertEquals(200 to "", request("HEAD", path))
+
+        // 真实 HTTP 请求应返回准确的 Content-Range 和区间内容。
+        val connection = URL(server.origin + path).openConnection() as HttpURLConnection
+        try {
+            connection.setRequestProperty("Range", "bytes=2-4")
+            assertEquals(206, connection.responseCode)
+            assertEquals("bytes 2-4/6", connection.getHeaderField("Content-Range"))
+            assertEquals("cde", connection.inputStream.bufferedReader().use { it.readText() })
+        } finally {
+            connection.disconnect()
+        }
+        assertEquals(206 to "ef", rawRequest("GET $path HTTP/1.1\r\nRange: bytes=-2\r\n\r\n"))
+        assertEquals(206 to "def", rawRequest("GET $path HTTP/1.1\r\nRange: bytes=3-\r\n\r\n"))
+        assertEquals(416, rawRequest("GET $path HTTP/1.1\r\nRange: bytes=6-\r\n\r\n").first)
+        assertEquals(401, request("DELETE", path).first)
+        assertEquals(204, request("DELETE", path, testKey).first)
+        assertEquals(404, request("GET", path).first)
+    }
+
+    @Test
     fun rejectsMissingAuthorizationHeader() {
         val (code, _) = request("GET", "/__panda/storage/user-state")
         assertEquals(401, code)

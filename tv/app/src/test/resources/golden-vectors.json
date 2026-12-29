@@ -470,7 +470,7 @@
     ],
     "isFinished": [
       false,
-      true,
+      false,
       false
     ],
     "progressPercent": [
@@ -479,25 +479,25 @@
     ],
     "progressText": [
       "第5集 · 剩余33分钟",
-      "已看完",
+      "剩余4分钟",
       "第5期"
     ],
     "playLabel": [
       "播放",
       "继续播放 第5集",
-      "播放"
+      "继续播放"
     ],
     "resumePosition": [
       720,
       0,
-      0
+      8300
     ],
     "historyRecord": [
       {
         "id": "db-1",
-        "episode": 6,
-        "position": 0,
-        "duration": 0
+        "episode": 5,
+        "position": 2600,
+        "duration": 2700
       },
       {
         "id": "db-1",

@@ -1,4 +1,4 @@
-import type { CatalogueIdentity, DataSource, HistoryEntry, HomeFeed, MediaItem, Page, Person, Playback, Quality, Settings, UserState } from '../contract/types'
+import type { ChapterPreset, CollectionInfo, CatalogueIdentity, DataSource, HistoryEntry, HomeFeed, MediaItem, Page, Person, Playback, Quality, Settings, UserState } from '../contract/types'
 import type { AlignInput, AlignmentResult, SourceHealthSnapshot } from './rules/types'
 import type { ResolvedAlignmentConfig, ResolvedBudgetConfig, ResolvedBufferConfig } from './rules/config'
 import type { DanmuCandidateSummary, DanmuFetchResult, DanmuPlatform, DanmuTuple } from '../main/danmu/types'
@@ -36,14 +36,17 @@ export type PersonInfo = { id: string; name: string; photo?: string }
 export type PlaySources = { current?: string; manual?: boolean; list: { key: string; name: string }[] }
 export type WindowState = { maximized: boolean; fullscreen: boolean; fullscreenLocked?: boolean }
 export type StateAction =
-  | { type: 'favorite'; id: string; catalogue?: CatalogueIdentity }
+  | { type: 'favorite'; id: string; count?: number; catalogue?: CatalogueIdentity }
   | { type: 'favorite:remove'; id: string }
   | { type: 'favorite:restore'; listings: Record<string, CatalogueIdentity> }
-  | { type: 'history:record'; entry: HistoryEntry }
+  | { type: 'history:record'; entry: HistoryEntry; watched?: HistoryEntry }
+  | { type: 'chapters'; key: string; value: ChapterPreset }
+  | { type: 'collection'; id: string; value: CollectionInfo }
   | { type: 'history:remove'; id: string }
   | { type: 'history:restore'; entry: HistoryEntry }
   | { type: 'history:clear' }
-  | { type: 'history:merge'; entries: HistoryEntry[] }
+  | { type: 'history:purge' }
+  | { type: 'history:merge'; paired?: boolean; entries: HistoryEntry[] }
   | { type: 'search:add'; query: string }
   | { type: 'search:clear' }
   | { type: 'settings'; patch: Partial<Settings> }
@@ -70,7 +73,26 @@ export type MobileCast = {
   stop(id: string): Promise<void>
 }
 
+export interface OfflineItem {
+  key: string
+  title: string
+  bytes: number
+  complete: boolean
+  active?: boolean
+  url?: string
+}
+
 export interface PandaBridge {
+  offline?: {
+    list(): Promise<OfflineItem[]>
+    save(title: string, url: string): Promise<'saved' | 'cancelled'>
+    remove(key: string): Promise<void>
+    cancel(): Promise<void>
+  }
+  pairing?: {
+    fingerprint(): Promise<string | null>
+    replace(code: string | null): Promise<void>
+  }
   syncHistory?(): Promise<{ synced: number; failed: number }>
   cast?: MobileCast
   routes: CustomRoutesApi
@@ -128,6 +150,10 @@ export interface PandaBridge {
     rotatePlayerInPage?: boolean
     animatePlayerRotation?: boolean
     fullscreen(value: boolean): Promise<void>
+    setPresentation?(state: { playing: boolean; status: boolean; navigation: boolean; autoPip: boolean; brightness: number }): Promise<void>
+    enterPip?(): Promise<void>
+    setMini?(enabled: boolean): Promise<void>
+    setOnTop?(enabled: boolean): Promise<void>
     setFullscreenLocked?(locked: boolean): Promise<void>
     getState(): Promise<WindowState>
     subscribe(listener: (state: WindowState) => void): () => void

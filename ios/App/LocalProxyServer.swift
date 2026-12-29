@@ -89,6 +89,7 @@ final class LocalProxyServer {
   private var listener: NWListener?
   private let queue = DispatchQueue(label: "app.panda.ios.proxy", qos: .userInitiated, attributes: .concurrent)
   private let stateLock = NSLock()
+  private let offlineLock = NSLock()
   private let airPlayLock = NSLock()
   private var airPlay: AirPlayRelay?
   private var playlists: [String: String] = [:]
@@ -410,6 +411,10 @@ final class LocalProxyServer {
       }
       let isMP4 = req.queryItems["format"] == "mp4"
       handleSegmentProxy(req, on: connection, streaming: isMP4 || req.method == "HEAD", mediaType: isMP4 ? "video/mp4" : nil)
+      return
+    }
+    if req.path.hasPrefix("/__panda/offline/") {
+      handleOffline(req, on: connection)
       return
     }
     if req.path.hasPrefix("/__panda/storage/") {
@@ -1116,6 +1121,114 @@ final class LocalProxyServer {
     }
   }
 
+  // 系统播放器只能携带会话路径，修改文件还必须通过请求头鉴权。
+  private func handleOffline(_ req: ParsedHTTPRequest, on connection: NWConnection) {
+    let prefix = "/__panda/offline/\(sessionSecret)/"
+    guard req.path.hasPrefix(prefix) else {
+      sendResponse(connection, status: 401, headers: [:], body: Data())
+      return
+    }
+    let name = String(req.path.dropFirst(prefix.count))
+    guard name.utf8.count == 36, name.hasSuffix(".mp4"),
+          name.prefix(32).allSatisfy({ "0123456789abcdef".contains($0) }) else {
+      sendResponse(connection, status: 400, headers: [:], body: Data())
+      return
+    }
+    let file = storageRoot.appendingPathComponent("offline").appendingPathComponent(name)
+    if req.method == "GET" || req.method == "HEAD" {
+      // 每个连接独立读取，播放器取消请求时同步结束文件读取。
+      Task { await serveOffline(req, file: file, on: connection) }
+      return
+    }
+    guard isAuthorizedHeader(req) else {
+      sendResponse(connection, status: 401, headers: [:], body: Data())
+      return
+    }
+    do {
+      let status = try changeOffline(req, file: file)
+      sendResponse(connection, status: status, headers: [:], body: Data())
+    } catch {
+      sendResponse(connection, status: 500, headers: [:], body: Data())
+    }
+  }
+
+  // 追加和删除共用一把锁，避免取消时留下迟到的分块。
+  private func changeOffline(_ req: ParsedHTTPRequest, file: URL) throws -> Int {
+    offlineLock.lock()
+    defer { offlineLock.unlock() } // 提前返回和抛错也会释放锁。
+    let manager = FileManager.default
+    let exists = manager.fileExists(atPath: file.path)
+    if req.method == "DELETE" {
+      if exists { try manager.removeItem(at: file) }
+      return 204
+    }
+    guard req.method == "PUT" else { return 405 }
+    guard !req.body.isEmpty else { return 400 }
+    guard req.body.count <= 512 * 1024 else { return 413 }
+    if !exists {
+      // 可重新下载的视频不进入 iCloud 备份。
+      var folder = file.deletingLastPathComponent()
+      try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+      var values = URLResourceValues()
+      values.isExcludedFromBackup = true
+      try folder.setResourceValues(values)
+      try req.body.write(to: file, options: .withoutOverwriting)
+      return 204
+    }
+    let handle = try FileHandle(forWritingTo: file)
+    defer { try? handle.close() }
+    let size = try handle.seekToEnd()
+    guard size + UInt64(req.body.count) <= 2 * 1024 * 1024 * 1024 else { return 413 }
+    try handle.write(contentsOf: req.body)
+    return 204
+  }
+
+  // 复用静态资源的区间解析，补齐尾部读取，拒绝多个区间。
+  private static func offlineRange(_ header: String?, total: Int) -> ClosedRange<Int>? {
+    guard total > 0 else { return nil }
+    guard let header else { return 0...(total - 1) }
+    guard header.hasPrefix("bytes="), header.dropFirst(6).allSatisfy({ "0123456789-".contains($0) }) else { return nil }
+    if header.hasPrefix("bytes=-") {
+      guard let count = Int(header.dropFirst(7)), count > 0 else { return nil }
+      return max(0, total - count)...(total - 1)
+    }
+    return staticRange(header, total: total)
+  }
+
+  // 等网络层发送完当前块后再读取下一块，限制单连接的内存占用。
+  private func serveOffline(_ req: ParsedHTTPRequest, file: URL, on connection: NWConnection) async {
+    var started = false
+    do {
+      let handle = try FileHandle(forReadingFrom: file)
+      defer { try? handle.close() }
+      let total = Int(try handle.seekToEnd())
+      let range = req.headers["range"]
+      guard let slice = Self.offlineRange(range, total: total) else {
+        sendResponse(connection, status: 416, headers: ["Content-Range": "bytes */\(total)"], body: Data())
+        return
+      }
+      var headers = ["Content-Type": "video/mp4", "Accept-Ranges": "bytes", "Cache-Control": "no-store",
+                     "Content-Length": String(slice.count)]
+      if range != nil { headers["Content-Range"] = "bytes \(slice.lowerBound)-\(slice.upperBound)/\(total)" }
+      try handle.seek(toOffset: UInt64(slice.lowerBound))
+      started = true
+      try await sendChunk(Self.responseHeader(status: range == nil ? 200 : 206, headers: headers), on: connection)
+      var remaining = req.method == "HEAD" ? 0 : slice.count
+      while remaining > 0 {
+        guard let chunk = try handle.read(upToCount: min(65536, remaining)), !chunk.isEmpty else {
+          connection.cancel()
+          return
+        }
+        try await sendChunk(chunk, on: connection)
+        remaining -= chunk.count
+      }
+      finishStream(on: connection)
+    } catch {
+      if started { connection.cancel() }
+      else { sendResponse(connection, status: 404, headers: [:], body: Data()) }
+    }
+  }
+
   private func handleStorage(_ req: ParsedHTTPRequest, on connection: NWConnection) {
     let rawKey = String(req.path.dropFirst("/__panda/storage/".count))
     let decodedKey = rawKey.removingPercentEncoding ?? rawKey
@@ -1203,7 +1316,7 @@ final class LocalProxyServer {
   private func corsHeaders() -> [String: String] {
     [
       "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, OPTIONS",
+      "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, DELETE, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type, X-Panda-Token, Range",
     ]
   }
@@ -1401,6 +1514,7 @@ final class LocalProxyServer {
     case 404: return "Not Found"
     case 405: return "Method Not Allowed"
     case 413: return "Payload Too Large"
+    case 416: return "Range Not Satisfiable"
     case 500: return "Internal Server Error"
     case 502: return "Bad Gateway"
     default: return "OK"

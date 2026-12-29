@@ -78,7 +78,9 @@ export class UserStore {
       if (action?.type === 'history:record' && tail?.action.type === 'history:record' &&
           action.entry.id === tail.action.entry.id && action.entry.episode === tail.action.entry.episode &&
           action.entry.episodeKey === tail.action.entry.episodeKey) {
-        tail.action = { type: 'history:record', entry: mergeProgress(tail.action.entry, action.entry) }
+        const entry = mergeProgress(tail.action.entry, action.entry)
+        const watched = entry.at === action.entry.at ? action.watched : tail.action.watched
+        tail.action = { type: 'history:record', entry, watched }
         tail.callers.push({ resolve, reject })
       } else this.pending.push({ action, callers: [{ resolve, reject }] })
       if (action?.type !== 'history:record') void this.flush()
@@ -105,7 +107,9 @@ export class UserStore {
         }
         try {
           const contents = JSON.stringify(next)
-          await atomicWriteAsync(`${this.path}.bak`, this.persisted ? JSON.stringify(this.state) : contents)
+          // 彻底清除时备份也必须使用清除后的快照，防止手动恢复旧记录。
+          const keepPrevious = this.persisted && write.action.type !== 'history:purge'
+          await atomicWriteAsync(`${this.path}.bak`, keepPrevious ? JSON.stringify(this.state) : contents)
           await atomicWriteAsync(this.path, contents)
         } catch (cause) { throw new Error('STATE_WRITE_FAILED', { cause }) }
         this.persisted = true

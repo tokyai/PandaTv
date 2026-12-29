@@ -153,7 +153,7 @@ export function FavoriteButton({ item, compact = false }: { item: MediaItem; com
   async function change() {
     setPending(true)
     try {
-      const next = await dispatch({ type: 'favorite', id, catalogue: catalogueHint(item) })
+      const next = await dispatch({ type: 'favorite', id, count: item.episodes, catalogue: catalogueHint(item) })
       notify(next.favorites.includes(id) ? t.toast.favorited : t.toast.unfavorited)
     }
     catch (error) { notify(errorText(error)) }
@@ -319,12 +319,18 @@ export function EpisodeRangeBar({ ranges, activeFrom, onSelect }: {
 }
 
 export function EpisodeCells({ item, current, from = 1, to = item.episodes ?? 1, onSelect }: { item: MediaItem; current?: number; from?: number; to?: number; onSelect?: (episode: number, key?: string) => void }) {
+  const { state: user } = useUser()
+  const played = new Map<string | number, boolean>()
+  for (const row of user.episodeHistory ?? []) {
+    if (row.id === item.id) played.set(row.episodeKey ?? row.episode, row.duration > 0 && row.position >= row.duration)
+  }
   return playableEpisodes(item, from, to).map(number => {
     const state = episodeState(number, current)
     const episodeKey = item.episodeKeys?.[number - 1]
     const path = episodePath(item.id, number, episodeKey)
+    const finished = played.get(episodeKey ?? number)
     return <a className={item.episodeTitles?.length ? 'eplist__item' : 'ep'} href={`#${path}`} key={number} aria-label={episodeLabel(item, number)} aria-current={state === 'current' ? 'true' : undefined}
-      data-current={dataAttr(state === 'current')} data-watched={dataAttr(state === 'watched')} onClick={event => {
+      data-current={dataAttr(state === 'current')} data-watched={dataAttr(finished === true)} data-started={dataAttr(finished === false)} onClick={event => {
         if (onSelect) { event.preventDefault(); onSelect(number, episodeKey) }
       }}>
       {item.episodeTitles?.length ? <><span className="eplist__num">{episodeLabel(item, number)}</span><span className="eplist__title">{item.episodeTitles[number - 1]}</span></> : number}

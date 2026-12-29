@@ -31,7 +31,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
   private func configureAudioSession() {
     let session = AVAudioSession.sharedInstance()
     try? session.setCategory(.playback, mode: .moviePlayback)
-    try? session.setActive(true)
+    // 由 WebKit 在实际播放时激活会话，避免打开首页打断其他音频。
   }
 }
 

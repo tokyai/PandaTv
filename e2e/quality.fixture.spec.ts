@@ -326,6 +326,42 @@ test('initial window fits inside the display work area', async () => {
   expect(bounds.y + bounds.height).toBeLessThanOrEqual(area.y + area.height + 1)
 })
 
+test('mini player restores native bounds, minimum size and pinning on exit or navigation', async () => {
+  const { app, page } = desktop
+  const windowState = () => app.evaluate(({ BrowserWindow }) => {
+    const win = BrowserWindow.getAllWindows()[0]
+    return { bounds: win.getNormalBounds(), minimum: win.getMinimumSize(), pinned: win.isAlwaysOnTop() }
+  })
+  const enterMini = async () => {
+    await clickPlayerControl(page, '播放工具')
+    await page.getByRole('button', { name: '迷你播放器', exact: true }).click()
+    await expect.poll(windowState).toMatchObject({ minimum: [320, 180], pinned: true })
+    await expect(page.locator('.watch-session[data-compact]')).toBeAttached()
+  }
+  const before = await windowState()
+  const restored = async (pinned: boolean) => {
+    await expect.poll(windowState).toMatchObject({ minimum: before.minimum, pinned })
+    const { bounds } = await windowState()
+    // Windows 在非整数缩放下往返换算窗口坐标可能相差一个逻辑像素。
+    for (const key of ['x', 'y', 'width', 'height'] as const) {
+      expect(Math.abs(bounds[key] - before.bounds[key])).toBeLessThanOrEqual(1)
+    }
+  }
+  await openFixturePlayer(page)
+  const video = await page.locator('.player__video').elementHandle()
+  await enterMini()
+  await clickPlayerControl(page, '退出迷你模式')
+  await restored(before.pinned)
+  expect(await video!.evaluate(node => node === document.querySelector('.player__video'))).toBe(true)
+  await playing(page)
+
+  await page.evaluate(() => window.panda.window.setOnTop!(true))
+  await enterMini()
+  await clickPlayerControl(page, '返回')
+  await page.locator('.detail__actions').waitFor()
+  await restored(true)
+})
+
 test('macOS traffic lights keep clear of the desktop topbar and player back controls', async () => {
   const { page } = desktop
   const macInset = async (selector: string) => {
@@ -811,7 +847,20 @@ test('actual settings, channel layout and modal controls remain readable at supp
 
 test('watched numbers and titled episodes remain readable and actionable in the actual detail and drawer', async () => {
   const { page, dir } = desktop
-  await page.evaluate(async () => { await window.panda.user.dispatch({ type: 'history:record', entry: { id: 'db-2001', episode: 2, position: 35, duration: 120, at: Date.now() } }); location.hash = '#/detail/db-2001' })
+  const openSeries = async (id: string) => {
+    await page.evaluate(async id => {
+      const { episodeKeys } = await window.panda.data.availability(id)
+      const at = Date.now()
+      const first = { id, episode: 1, episodeKey: episodeKeys?.[0], position: 120, duration: 120, at: at - 1 }
+      const second = { id, episode: 2, episodeKey: episodeKeys?.[1], position: 35, duration: 120, at }
+      await window.panda.user.dispatch({ type: 'history:record', entry: first, watched: first })
+      await window.panda.user.dispatch({ type: 'history:record', entry: second, watched: second })
+      location.hash = '#/detail/' + id
+    }, id)
+    await expect(page.locator('[data-started]')).toHaveCount(1)
+    await expect(page.locator('[data-watched]')).toHaveCount(1)
+  }
+  await openSeries('db-2001')
   const watched = page.locator('.ep[data-watched]').first()
   await watched.waitFor()
   const detail = await contrast(watched)
@@ -838,7 +887,7 @@ test('watched numbers and titled episodes remain readable and actionable in the 
   await expect(dialog).toBeHidden()
   await expect(page.getByRole('button', { name: '选集', exact: true })).toBeFocused()
   await clickPlayerControl(page, '返回')
-  await page.evaluate(async () => { await window.panda.user.dispatch({ type: 'history:record', entry: { id: 'db-2002', episode: 2, position: 35, duration: 120, at: Date.now() } }); location.hash = '#/detail/db-2002' })
+  await openSeries('db-2002')
   const named = page.locator('.eplist__item[data-watched]').first()
   await named.waitFor()
   await expect(named).toContainText('序章')

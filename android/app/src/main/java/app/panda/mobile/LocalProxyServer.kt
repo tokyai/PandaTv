@@ -55,6 +55,7 @@ class LocalProxyServer(
     private val context: android.content.Context? = null,
     private val rotatePlayerInPage: Boolean = false,
     private val animatePlayerRotation: Boolean = false,
+    private val supportsPip: Boolean = false,
 ) {
     private val tvBox by lazy { context?.let { app.panda.tv.tvbox.TvBoxNativeHost(it, { port }, onCloudLogin = { scope, provider, specs ->
         onNativeAction?.invoke(NativeAction("cloud-login", gson.toJsonTree(mapOf("scope" to scope, "provider" to provider.id,
@@ -80,6 +81,7 @@ class LocalProxyServer(
     }
 
     private val playlistLock = Any()
+    private val offlineLock = Any()
     private val playlists = object : LinkedHashMap<String, String>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 32
     }
@@ -277,6 +279,7 @@ class LocalProxyServer(
                     }
                     handleSegmentProxy(req, output)
                 }
+                req.path.startsWith("/__panda/offline/") -> handleOffline(req, output)
                 req.path.startsWith("/__panda/storage/") -> {
                     if (!isAuthorizedHeader(req)) {
                         writeResponse(output, 401, mapOf("Content-Type" to "text/plain"), "Unauthorized".toByteArray())
@@ -366,6 +369,7 @@ class LocalProxyServer(
         } ?: 0L
         if (mediaOnly && (declaredLength != 0L || (method != "GET" && method != "HEAD"))) return null
         if (declaredLength > MAX_HTTP_BODY_BYTES) throw HttpReadException(413)
+        if (target.startsWith("/__panda/offline/") && declaredLength > OFFLINE_BLOCK) throw HttpReadException(413)
         val contentLength = declaredLength.toInt()
         val body = ByteArray(contentLength)
         var readTotal = 0
@@ -407,6 +411,7 @@ class LocalProxyServer(
             addProperty("platform", "android")
             addProperty("rotatePlayerInPage", rotatePlayerInPage)
             addProperty("animatePlayerRotation", animatePlayerRotation)
+            addProperty("supportsPip", supportsPip)
             addProperty("version", appVersion)
             addProperty("arch", arch)
             addProperty("origin", origin)
@@ -734,11 +739,11 @@ class LocalProxyServer(
                 }
                 if (req.method == "HEAD") {
                     writeResponseHeaders(output, status, headers, length)
-                } else if (body != null && (length >= 0L || publicOnly || onMedia != null)) {
+                } else if (body != null) {
                     if (resp.isSuccessful) onMedia?.invoke()
                     writeStreamingResponse(output, status, headers, length, body.byteStream(), range?.first ?: 0L)
                 } else {
-                    writeResponse(output, resp.code, headers, body?.bytes() ?: ByteArray(0))
+                    writeResponse(output, resp.code, headers, ByteArray(0))
                 }
             }
         } catch (_: Exception) {
@@ -771,6 +776,52 @@ class LocalProxyServer(
             request = nextBuilder.build()
         }
         throw IOException("Too many upstream redirects")
+    }
+
+    // 播放器不能自定义请求头，读文件使用会话路径，写入和删除还要验证请求头。
+    private fun handleOffline(req: HttpReq, output: OutputStream) {
+        val prefix = "/__panda/offline/$sessionKey/"
+        val name = req.path.removePrefix(prefix)
+        if (!req.path.startsWith(prefix)) return writeResponse(output, 401, emptyMap(), ByteArray(0))
+        if (!OFFLINE_NAME.matches(name)) return writeResponse(output, 400, emptyMap(), ByteArray(0))
+        val file = File(File(storageRoot, "offline"), name)
+        try {
+            if (req.method == "GET" || req.method == "HEAD") return serveOffline(req, file, output)
+            if (!isAuthorizedHeader(req)) return writeResponse(output, 401, emptyMap(), ByteArray(0))
+            val status = synchronized(offlineLock) { changeOffline(req, file) }
+            writeResponse(output, status, emptyMap(), ByteArray(0))
+        } catch (_: IOException) {
+            writeResponse(output, 500, emptyMap(), ByteArray(0))
+        }
+    }
+
+    // 串行追加和删除，取消后不能留下尚未写完的分块。
+    private fun changeOffline(req: HttpReq, file: File): Int {
+        if (req.method == "DELETE") return if (!file.exists() || file.delete()) 204 else 500
+        if (req.method != "PUT") return 405
+        if (req.body.isEmpty()) return 400
+        if (file.length() + req.body.size > 2L * 1024 * 1024 * 1024) return 413
+        file.parentFile?.mkdirs()
+        FileOutputStream(file, true).use { it.write(req.body) } // use 在异常时也会关闭文件。
+        return 204
+    }
+
+    // 直接定位到请求起点，拖动长视频时不扫描前面的字节。
+    private fun serveOffline(req: HttpReq, file: File, output: OutputStream) {
+        if (!file.isFile) return writeResponse(output, 404, emptyMap(), ByteArray(0))
+        val total = file.length()
+        val range = req.headers["range"]
+        val slice = offlineRange(range, total)
+            ?: return writeResponse(output, 416, mapOf("Content-Range" to "bytes */$total"), ByteArray(0))
+        val headers = mutableMapOf("Content-Type" to "video/mp4", "Accept-Ranges" to "bytes", "Cache-Control" to "no-store")
+        if (range != null) headers["Content-Range"] = "bytes ${slice.first}-${slice.last}/$total"
+        val status = if (range == null) 200 else 206
+        val length = slice.last - slice.first + 1
+        if (req.method == "HEAD") return writeResponseHeaders(output, status, headers, length)
+        file.inputStream().use { stream ->
+            stream.channel.position(slice.first)
+            writeStreamingResponse(output, status, headers, length, stream, 0L)
+        }
     }
 
     private fun handleStorage(req: HttpReq, output: OutputStream) {
@@ -926,7 +977,7 @@ class LocalProxyServer(
 
     private fun corsHeaders(): Map<String, String> = mapOf(
         "Access-Control-Allow-Origin" to "*",
-        "Access-Control-Allow-Methods" to "GET, POST, PUT, OPTIONS",
+        "Access-Control-Allow-Methods" to "GET, HEAD, POST, PUT, DELETE, OPTIONS",
         "Access-Control-Allow-Headers" to "Content-Type, X-Panda-Token, Range",
     )
 
@@ -983,6 +1034,26 @@ class LocalProxyServer(
     }
 
     companion object {
+        private const val OFFLINE_BLOCK = 512 * 1024
+        private val OFFLINE_NAME = Regex("[0-9a-f]{32}\\.mp4")
+        private val OFFLINE_RANGE = Regex("bytes=([0-9]*)-([0-9]*)")
+
+        // 支持闭区间、从某处读到结尾和读取末尾 N 字节三种单区间请求。
+        private fun offlineRange(header: String?, total: Long): LongRange? {
+            if (total <= 0) return null
+            if (header == null) return 0L until total
+            val parts = OFFLINE_RANGE.matchEntire(header)?.groupValues ?: return null
+            if (parts[1].isEmpty()) {
+                val count = parts[2].toLongOrNull() ?: return null
+                if (count == 0L) return null
+                return maxOf(0L, total - count) until total
+            }
+            val start = parts[1].toLongOrNull() ?: return null
+            val end = if (parts[2].isEmpty()) total - 1 else parts[2].toLongOrNull() ?: return null
+            if (start >= total || start > end) return null
+            return start..minOf(total - 1, end)
+        }
+
         private val CLOSED_RANGE = Regex("bytes=(\\d+)-(\\d+)")
 
         private fun boundedRange(header: String?, total: Long): LongRange? {
@@ -1114,6 +1185,7 @@ class LocalProxyServer(
             405 -> "Method Not Allowed"
             409 -> "Conflict"
             413 -> "Payload Too Large"
+            416 -> "Range Not Satisfiable"
             500 -> "Internal Server Error"
             501 -> "Not Implemented"
             502 -> "Bad Gateway"
