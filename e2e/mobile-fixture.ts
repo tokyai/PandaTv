@@ -82,6 +82,11 @@ export async function mobileFixture(page: Page, platform: 'android' | 'ios' | 'i
         if (failures.sourceManifest) return route.fulfill({ status: 503 })
         return route.fulfill({ json: { version: bundledRules.version + 1, verifiedAt: '2026-11-24', maxDropRatio: 0.15, foreignBlockMaxSeconds: 60, sources } })
       }
+      // 启动版本清单属于应用更新，仍由 requests 记录。仅排除这两个精确地址。
+      if (upstream.href === 'https://104.233.232.238:8443/apex-app/pandatv/android/latest.json' ||
+          upstream.href === 'https://104.233.232.238:8443/apex-app/pandatv/ios/latest.json') {
+        return route.fulfill({ status: 404 })
+      }
       contentRequests.push(upstream.host)
       if (upstream.hostname === 'top.baidu.com') {
         const board = upstream.searchParams.get('tab') === 'teleplay' ? 'teleplay' : 'movie'

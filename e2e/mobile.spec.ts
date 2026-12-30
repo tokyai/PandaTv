@@ -682,7 +682,9 @@ test('playback regression: subtitle offset, manual chapters and diagnostics use 
   await expect.poll(() => JSON.parse(files.get(primary)!).chapterPresets?.[work + ':all']).toEqual({ intro: 4, outro: 3 })
   await expect(tools).toContainText('已缓冲')
   await tools.getByRole('button', { name: '关闭播放工具' }).click()
-  await video.evaluate((v: HTMLVideoElement) => v.play())
+  // 通过真实播放按钮恢复，避免在 WebKit 中等待被片头跳转中断的 play() Promise。
+  await page.locator('.player__play').tap()
+  await expect(video).toHaveJSProperty('paused', false)
   await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThanOrEqual(4)
   await expect(page.getByText('已跳过片头')).toBeVisible()
 })
@@ -899,6 +901,14 @@ test('mobile progress bar follows the real buffered interval and keeps its endpo
   expect(Math.abs(snapshot.marker.left + snapshot.marker.width / 2 - last.right)).toBeLessThanOrEqual(2)
   expect(snapshot.marker.bottom).toBeLessThanOrEqual(snapshot.track.top + 1)
   release()
+  // WebKit 暂停后可能停止拉取尾段。恢复真实播放，直到媒体本身报告已缓冲到片尾。
+  await page.locator('.player__play').tap()
+  await expect.poll(() => video.evaluate((v: HTMLVideoElement) => {
+    const end = v.buffered.length ? v.buffered.end(v.buffered.length - 1) : 0
+    return v.duration - end
+  })).toBeLessThanOrEqual(0.05)
+  await video.evaluate((v: HTMLVideoElement) => v.pause())
+  await expect(video).toHaveJSProperty('paused', true)
   await expect(page.locator('.seek__buffer-end')).toHaveCount(0)
   await page.getByRole('button', { name: '播放工具', exact: true }).click()
   const diagnostics = await video.evaluate((v: HTMLVideoElement) => {
@@ -2430,6 +2440,8 @@ test('mobile danmu runs through danmu.js and follows playback, pause, and seek',
     const layerWhileIdle = await layer.boundingBox()
     expect(Math.abs(layerWhileIdle!.y - layerBeforeIdle!.y)).toBeLessThan(1)
     expect((await moving.boundingBox())!.y).toBeCloseTo(laneBeforeIdle, 0)
+    // 两次单击之间避开左侧双击快退窗口，否则会跳回零秒并清空屏幕上的弹幕。
+    await page.waitForTimeout(450)
     await tapPicture()
     await expect(controls).toHaveCSS('opacity', '1')
 
@@ -2453,7 +2465,7 @@ test('mobile danmu runs through danmu.js and follows playback, pause, and seek',
       return Boolean(match && Number(match[1]) >= 55)
     }), { timeout: 8_000 }).toBe(true)
   } finally {
-    await page.setViewportSize(portrait)
+    if (!page.isClosed()) await page.setViewportSize(portrait)
   }
 })
 
