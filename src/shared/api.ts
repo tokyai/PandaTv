@@ -71,6 +71,7 @@ export type MobileCast = {
 }
 
 export interface PandaBridge {
+  live: import('./live').LiveApi
   syncHistory?(): Promise<{ synced: number; failed: number }>
   cast?: MobileCast
   routes: CustomRoutesApi
@@ -96,7 +97,7 @@ export interface PandaBridge {
     acceptSwitch(id: string, episode: number, selectionId: number, episodeKey?: string): Promise<boolean>
     confirmPlayback(id: string, episode: number, lineKey: string, episodeKey?: string): Promise<void>
     /** Layered time alignment for a source switch. The renderer supplies frame scores, never thresholds. */
-    align(input: AlignInput): Promise<AlignmentResult>
+    align(input: AlignInput, attempt?: 'probe' | 'manual'): Promise<AlignmentResult>
     /** The episode from the one source the viewer picked. */
     playbackFrom(id: string, episode: number, source: string, quality?: Quality): Promise<Playback>
     /** A home feed read after the one `home()` answered with, when it differs. */
@@ -125,6 +126,7 @@ export interface PandaBridge {
     minimize(): Promise<void>
     maximize(): Promise<void>
     close(): Promise<void>
+    tablet?: boolean
     rotatePlayerInPage?: boolean
     animatePlayerRotation?: boolean
     fullscreen(value: boolean): Promise<void>

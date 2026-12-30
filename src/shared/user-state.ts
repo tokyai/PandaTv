@@ -5,6 +5,7 @@ import {
   DANMU_MAX_BLOCK_WORDS,
   DANMU_SPEEDS,
   DEFAULT_SETTINGS,
+  FULLSCREEN_CLOCK_MODES,
   QUALITIES,
   SPEEDS,
 } from '../contract/constants'
@@ -77,6 +78,12 @@ function settingsPatch(value: unknown): Partial<Settings> {
       result[key] = normalized
       continue
     }
+    if (key === 'fullscreenClock') {
+      const mode = FULLSCREEN_CLOCK_MODES.find(mode => mode === field)
+      if (!mode) throw new Error('INVALID_INPUT')
+      result.fullscreenClock = mode
+      continue
+    }
     const valid = ['autoNext', 'skipIntro', 'muted', 'danmuEnabled', 'lanHistory'].includes(key)
       ? typeof field === 'boolean'
       : key === 'volume'
@@ -145,10 +152,20 @@ export async function restoreFavoriteListings(
   const missing = state.favorites.filter(id => id.startsWith('vod-') && !state.favoriteListings[id])
   if (!missing.length) return
   const listings: Record<string, CatalogueIdentity> = {}
-  await Promise.all(missing.map(async id => {
-    const listing = catalogueIdentity(id, await cachedListing(id))
-    if (listing) listings[id] = listing
-  }))
+  // Older profiles can contain 10,000 IDs. Bound outstanding reads and give
+  // startup rendering a turn even if the cache resolves entirely in memory.
+  const batchSize = 32
+  let failures = 0
+  for (let start = 0; start < missing.length; start += batchSize) {
+    if (start && start % 256 === 0) await new Promise(resolve => setTimeout(resolve, 0))
+    await Promise.all(missing.slice(start, start + batchSize).map(async id => {
+      try {
+        const listing = catalogueIdentity(id, await cachedListing(id))
+        if (listing) listings[id] = listing
+      } catch { failures++ }
+    }))
+  }
+  if (failures) console.info('[metadata] Could not read cached favorites:', failures)
   if (Object.keys(listings).length) await user.dispatch({ type: 'favorite:restore', listings })
 }
 
@@ -157,20 +174,20 @@ export function parseUserState(text: string): UserState {
   if (!saved || !Array.isArray(saved.favorites) || !Array.isArray(saved.history) || !Array.isArray(saved.searches)) {
     throw new Error('STATE_CORRUPT')
   }
-  saved.favorites.forEach(validId)
+  // An invalid legacy row must not make other favorites and progress unreadable.
+  const favorites = saved.favorites.filter(id => typeof id === 'string' && idPattern.test(id))
   const latest = new Map<string, HistoryEntry>()
   for (const raw of saved.history) {
     try {
       const entry = validateHistory(raw, Number.MAX_SAFE_INTEGER)
-      const previous = latest.get(entry.id)
-      if (!previous || previous.at < entry.at) latest.set(entry.id, entry)
+      latest.set(entry.id, mergeProgress(latest.get(entry.id), entry, 'sync'))
     } catch { /* Keep the other playable records. */ }
   }
   const history = [...latest.values()].sort((a, b) => b.at - a.at).slice(0, 10000)
   const searches = saved.searches.filter(q => typeof q === 'string' && q.length <= 200).map(q => q.trim()).filter(Boolean)
   const settings = loadSettings(saved.settings)
   return withFavoriteListings({
-    favorites: [...new Set(saved.favorites)].slice(0, 10000),
+    favorites: [...new Set(favorites)].slice(0, 10000),
     favoriteListings: {},
     history,
     searches: [...new Set(searches)].slice(0, 8),
@@ -184,8 +201,10 @@ export function reduceUser(state: UserState, action: StateAction): UserState {
     case 'favorite':
     case 'favorite:remove': {
       validId(action.id)
+      const exists = state.favorites.includes(action.id)
+      if (action.type === 'favorite:remove' && !exists && !state.favoriteListings[action.id]) return state
       const favoriteListings = { ...state.favoriteListings }
-      if (action.type === 'favorite:remove' || state.favorites.includes(action.id)) {
+      if (action.type === 'favorite:remove' || exists) {
         delete favoriteListings[action.id]
         return { ...state, favorites: state.favorites.filter(id => id !== action.id), favoriteListings }
       }
@@ -215,11 +234,13 @@ export function reduceUser(state: UserState, action: StateAction): UserState {
       }
       return next
     }
-    case 'history:remove':
+    case 'history:remove': {
       validId(action.id)
-      return { ...state, history: state.history.filter(h => h.id !== action.id) }
+      const history = state.history.filter(h => h.id !== action.id)
+      return history.length === state.history.length ? state : { ...state, history }
+    }
     case 'history:clear':
-      return { ...state, history: [] }
+      return state.history.length ? { ...state, history: [] } : state
     case 'history:merge': {
       if (!state.settings.lanHistory || !Array.isArray(action.entries) || action.entries.length > 10000) throw new Error('INVALID_INPUT')
       const byId = new Map(state.history.map(entry => [entry.id, entry]))
@@ -242,12 +263,23 @@ export function reduceUser(state: UserState, action: StateAction): UserState {
     case 'search:add': {
       if (typeof action.query !== 'string' || action.query.length > 200) throw new Error('INVALID_INPUT')
       const query = action.query.trim()
-      return query ? { ...state, searches: [query, ...state.searches.filter(q => q !== query)].slice(0, 8) } : state
+      if (!query || state.searches[0] === query) return state
+      return { ...state, searches: [query, ...state.searches.filter(q => q !== query)].slice(0, 8) }
     }
     case 'search:clear':
-      return { ...state, searches: [] }
-    case 'settings':
-      return { ...state, settings: { ...state.settings, ...settingsPatch(action.patch) } }
+      return state.searches.length ? { ...state, searches: [] } : state
+    case 'settings': {
+      const patch = settingsPatch(action.patch)
+      // Returning the same state skips disk writes and preserves the previous backup.
+      const changed = (Object.keys(patch) as (keyof Settings)[]).some(key => {
+        const previous = state.settings[key], next = patch[key]
+        if (Array.isArray(previous) && Array.isArray(next)) {
+          return previous.length !== next.length || previous.some((word, i) => word !== next[i])
+        }
+        return previous !== next
+      })
+      return changed ? { ...state, settings: { ...state.settings, ...patch } } : state
+    }
     default:
       throw new Error('INVALID_INPUT')
   }

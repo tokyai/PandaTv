@@ -85,6 +85,12 @@ jobs:
       - run: npm run check:rules
       - run: npm run build:mobile
         if: inputs.run-android || inputs.run-ios
+      - name: Generate 480p HLS segments for mobile IPTV tests
+        if: inputs.run-android || inputs.run-ios
+        run: |
+          python3 -m venv "$RUNNER_TEMP/fixture-tools"
+          "$RUNNER_TEMP/fixture-tools/bin/pip" --disable-pip-version-check -q install imageio-ffmpeg==0.6.0
+          "$RUNNER_TEMP/fixture-tools/bin/python" scripts/generate-fixture-hls.py --quality 480
       - name: Test the production mobile bundle
         if: inputs.run-android || inputs.run-ios
         run: |
@@ -254,6 +260,10 @@ jobs:
       - run: npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
       - name: Build Linux AppImage and deb packages
         run: npm run dist:linux -- --publish never
+      - name: Verify installed launcher icon sizes in the deb
+        run: |
+          dpkg-deb --extract release/*.deb "$RUNNER_TEMP/panda-deb"
+          node scripts/linux-icons.mjs verify "$RUNNER_TEMP/panda-deb"
       - name: Inspect packaged application
         run: node scripts/asar-check.cjs release/linux-unpacked/resources/app.asar
       - name: Cache offline playback media

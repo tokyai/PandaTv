@@ -7,7 +7,7 @@ import drpyRules from '../resources/drpy/official-routes.json'
 
 type Source = 'a' | 'b' | 'c'
 type Behaviour = 'normal' | 'json' | 'empty' | 'offline'
-export type NetworkCall = { host: string; path: string; q?: string; start?: string; range?: string; status: number }
+export type NetworkCall = { host: string; path: string; q?: string; start?: string; range?: string; status: number; hlsSkip?: string }
 const installer = Buffer.from('Panda update download fixture\n')
 const installerVersion = '9.9.0'
 const installerNames = [
@@ -44,9 +44,10 @@ export async function qualityNetwork() {
   const calls: NetworkCall[] = []
   const state = {
     metadataOffline: false, metadataDelayMs: 0, searchUnavailable: false, sources: { a: 'json', b: 'normal', c: 'normal' } as Record<Source, Behaviour>,
-    holdPlayback: false, shortPlaylist: '', segmentDelayMs: 0, extendedCatalogue: '', emptyCatalogue: false, chapters: false,
-    episodeNumbers: undefined as number[] | undefined, totalEpisodes: 3, undecodableSources: 0, damagedSegments: [] as string[],
-    drpyHost: 'https://a.catalog.qa.example.org', failNextPlayback: false, taggedTvDetail: false,
+    holdPlayback: false, shortPlaylist: '', segmentDelayMs: 0, extendedCatalogue: '', emptyCatalogue: false, chapters: false, masterWithAudio: false,
+    episodeNumbers: undefined as number[] | undefined, totalEpisodes: 3, undecodableSources: 0,
+    damagedSegment: undefined as { file: string; persistent: boolean; source?: Source; hits: number } | undefined,
+    drpyHost: 'https://a.catalog.qa.example.org', failNextPlayback: false, taggedTvDetail: false, iptvErrorPage: false,
   }
   const held = new Set<() => void>()
   let segmentsAfterFirst: Promise<void> | undefined
@@ -65,6 +66,12 @@ export async function qualityNetwork() {
     }
     if (host === 'cdn.jsdelivr.net' && url.pathname === '/gh/7788dev/PandaTv@master/resources/drpy/official-routes.json') {
       json(res, { ...drpyRules, version: drpyRules.version + 1 })
+      return
+    }
+    if (host === 'www.ikanpp.com' && url.pathname === '/search') {
+      record.status = 403
+      res.writeHead(403, { 'content-type': 'text/html' })
+      res.end('<html>Forbidden</html>')
       return
     }
     if (host === 'api.github.com' && url.pathname === '/repos/7788dev/PandaTv/releases') {
@@ -229,9 +236,29 @@ export async function qualityNetwork() {
       if (behaviour === 'json') { json(res, { error: 'Successful HTTP response without media' }); return }
       if (behaviour === 'empty') { res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': 0 }); res.end(); return }
       const quality = source === 'c' ? '1080' : source === 'b' ? '720' : '480'
+      if (url.pathname === '/iptv') {
+        res.writeHead(200, { 'content-type': 'text/plain' })
+        if (state.iptvErrorPage) { res.end('<html><body>Service unavailable,try-later</body></html>'); return }
+        res.end('资讯,#genre#\n测试新闻,https://a.media.qa.example.org/broken.mp4#https://b.media.qa.example.org/rolling$备用\n体育,#genre#\n测试体育,https://b.media.qa.example.org/episode-1.m3u8')
+        return
+      }
+      if (url.pathname === '/rolling') {
+        record.hlsSkip = url.searchParams.get('_HLS_skip') ?? undefined
+        const start = calls.filter(call => call.path === '/rolling').length - 1
+        // Leave room to seek backwards at 30% even when the window slides just before pause.
+        const segments = Array.from({ length: 10 }, (_, i) => '#EXTINF:2,\n720/segment-' + String(start + i).padStart(3, '0') + '.ts')
+        res.writeHead(200, { 'content-type': 'text/plain' })
+        res.end(['#EXTM3U', '#EXT-X-TARGETDURATION:2', '#EXT-X-SERVER-CONTROL:CAN-SKIP-UNTIL=12',
+          '#EXT-X-MEDIA-SEQUENCE:' + start, ...segments].join('\n') + '\n')
+        return
+      }
       if (/episode-\d+\.m3u8$/.test(url.pathname)) {
         const body = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=854x480\n480/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1600000,RESOLUTION=1280x720\n720/index.m3u8\n' + (source === 'c' ? '#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080\n1080/index.m3u8\n' : '')
-        res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' }); res.end(body); return
+        // Declaring the multiplexed audio group keeps the master in the real proxy.
+        const playlist = state.masterWithAudio ? body
+          .replace('#EXTM3U', '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="mix",NAME="Main",DEFAULT=YES,AUTOSELECT=YES')
+          .replaceAll('#EXT-X-STREAM-INF:', '#EXT-X-STREAM-INF:AUDIO="mix",') : body
+        res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' }); res.end(playlist); return
       }
       const relative = url.pathname.endsWith('.mp4') ? `${quality}/playback.mp4` : url.pathname.replace(/^\//, '')
       // These sources pass the 16 KiB file-head probe, but the decoder receives nothing it
@@ -252,12 +279,17 @@ export async function qualityNetwork() {
       if (!file.startsWith(media + '\\') && !file.startsWith(media + '/')) throw new Error('Invalid media fixture path')
       let body: Buffer
       try { body = readFileSync(file) } catch { record.status = 404; json(res, { error: 'Missing transport fixture' }, 404); return }
-      if (state.damagedSegments.length && relative.endsWith('/' + state.damagedSegments[0])) {
+      const damage = state.damagedSegment
+      // A decoder reset can fetch a fragment more than once. Keep a persistent
+      // fault on the original line without corrupting the replacement stream.
+      if (damage && relative.endsWith('/' + damage.file) &&
+          (!damage.hits || (damage.persistent && damage.source === source))) {
         // Keep the TS container readable but make the first keyframe undecodable.
         const keyframe = body.indexOf(Buffer.from([0, 0, 1, 0x65]))
         if (keyframe < 0) throw new Error('Missing fixture keyframe')
         body.fill(0xff, keyframe + 4, keyframe + 12)
-        state.damagedSegments.shift()
+        damage.source = source
+        damage.hits++
       }
       if (relative.endsWith('.m3u8')) {
         if (state.chapters) body = Buffer.from(body.toString().replace('#EXTINF:', [
