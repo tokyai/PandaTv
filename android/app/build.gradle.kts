@@ -6,9 +6,12 @@ plugins {
     id("com.android.application")
 }
 
+// 双 ABI 测试包统一由脚本临时签名，构建时跳过本机的发行签名配置。
+val pandaTestAbis = providers.gradleProperty("pandaTestAbis").orNull == "true"
 val keystorePropsFile = rootProject.file("keystore.properties")
+val useReleaseKeystore = !pandaTestAbis && keystorePropsFile.exists()
 val keystoreProps = Properties().apply {
-    if (keystorePropsFile.exists()) {
+    if (useReleaseKeystore) {
         keystorePropsFile.inputStream().use { load(it) }
     }
 }
@@ -72,6 +75,16 @@ android {
         versionName = androidVersion["version"] as String
     }
 
+    // 只为测试任务生成两个独立输出，常规构建保持单包。
+    if (pandaTestAbis) {
+        splits.abi {
+            isEnable = true
+            reset()
+            include("armeabi-v7a", "arm64-v8a")
+            isUniversalApk = false
+        }
+    }
+
     androidResources {
         localeFilters += listOf("zh", "zh-rCN")
         // Runtime dependency licenses include generated folders named _scope_package.
@@ -108,7 +121,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
-            if (keystorePropsFile.exists()) {
+            if (useReleaseKeystore) {
                 signingConfig = signingConfigs.getByName("release")
             }
         }

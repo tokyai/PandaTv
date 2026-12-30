@@ -3,6 +3,10 @@ name: Build packages
 on:
   workflow_call:
     inputs:
+      test-packages:
+        description: Limit desktop packaging to Windows, skip TV and sign split Android APKs with a test key
+        type: boolean
+        default: false
       release-tag:
         description: Expected desktop version tag; empty for CI builds
         type: string
@@ -220,7 +224,7 @@ jobs:
           retention-days: 7
 
   linux:
-    if: inputs.run-desktop
+    if: inputs.run-desktop && !inputs.test-packages
     name: Linux x64
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -379,7 +383,7 @@ jobs:
           retention-days: 30
 
   apple:
-    if: inputs.run-desktop
+    if: inputs.run-desktop && !inputs.test-packages
     name: macOS
     # Intel also runs the x64 Electron packaging smoke used during releases.
     runs-on: macos-26-intel
@@ -505,7 +509,7 @@ jobs:
           retention-days: 7
 
   tv:
-    if: inputs.run-tv
+    if: inputs.run-tv && !inputs.test-packages
     name: Android TV (API 21+)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -609,7 +613,7 @@ jobs:
     timeout-minutes: 25
     env:
       PANDA_RELEASE_TAG: ${{ inputs.release-tag }}
-      PANDA_SIGNED_ANDROID: ${{ inputs.signed-android }}
+      PANDA_SIGNED_ANDROID: ${{ inputs.signed-android && !inputs.test-packages }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -643,7 +647,7 @@ jobs:
           gradle-version: ${{ steps.metadata.outputs.gradle_version }}
           cache-read-only: ${{ github.event_name == 'pull_request' }}
       - name: Restore Android release signing key
-        if: inputs.signed-android
+        if: inputs.signed-android && !inputs.test-packages
         run: node scripts/ci-release.mjs prepare-signing-android
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -655,8 +659,15 @@ jobs:
           TV_KEY_ALIAS: ${{ secrets.TV_KEY_ALIAS }}
           TV_KEY_PASSWORD: ${{ secrets.TV_KEY_PASSWORD }}
       - name: Unit tests, API compatibility lint and release APK
-        run: gradle -p android --no-daemon --parallel --build-cache testDebugUnitTest lintRelease assembleRelease
+        run: gradle -p android --no-daemon --parallel --build-cache ${{ inputs.test-packages && '-PpandaTestAbis=true' || '' }} testDebugUnitTest lintRelease assembleRelease
+      - name: Sign, verify and collect ARM32 and ARM64 test APKs
+        if: inputs.test-packages
+        env:
+          BUILD_TOOLS: ${{ steps.metadata.outputs.build_tools }}
+          ANDROID_VERSION: ${{ steps.metadata.outputs.android_version }}
+        run: bash scripts/sign-test-apks.sh
       - name: Verify embedded mobile web bundle inside APK
+        if: ${{ !inputs.test-packages }}
         shell: bash
         run: |
           apk="android/app/build/outputs/apk/release/$([ "$PANDA_SIGNED_ANDROID" = "true" ] && echo app-release.apk || echo app-release-unsigned.apk)"
@@ -664,7 +675,7 @@ jobs:
           node scripts/mobile-bundle.mjs verify-apk "$apk"
           unzip -p "$apk" assets/web/resources/play-sources.json | cmp - resources/play-sources.json
       - name: Verify release signature
-        if: inputs.signed-android
+        if: inputs.signed-android && !inputs.test-packages
         shell: bash
         env:
           BUILD_TOOLS: ${{ steps.metadata.outputs.build_tools }}
@@ -673,6 +684,7 @@ jobs:
           cat .tmp/android-apk-signature.txt
           grep -F 'Verified using v2 scheme (APK Signature Scheme v2): true' .tmp/android-apk-signature.txt
       - name: Collect Android Mobile APK
+        if: ${{ !inputs.test-packages }}
         run: node scripts/ci-release.mjs collect-android
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -683,7 +695,7 @@ jobs:
           retention-days: 14
           compression-level: 0
       - name: Remove signing material
-        if: always() && inputs.signed-android
+        if: always() && inputs.signed-android && !inputs.test-packages
         run: node scripts/ci-release.mjs clean-signing-android
       - name: Upload test diagnostics
         if: failure()
