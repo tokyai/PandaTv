@@ -4,6 +4,7 @@ import { dirname } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { UserState } from '../contract/types'
 import type { StateAction, StateRecovery } from '../shared/api'
+import { PlaybackLines } from '../shared/playback-lines'
 import { initialUserState, mergeProgress, parseUserState as parseState, reduceUser, validateHistory, validId } from '../shared/user-state'
 
 export { initialUserState, reduceUser, validateHistory, validId }
@@ -30,11 +31,13 @@ export async function atomicWriteAsync(path: string, bytes: string | Buffer) {
 }
 
 interface PendingWrite {
-  action: StateAction
+  action?: StateAction
+  lineWork?: string
   callers: { resolve(state: UserState): void; reject(error: unknown): void }[]
 }
 
 export class UserStore {
+  readonly playbackLines = new PlaybackLines(async id => { await this.enqueue(undefined, id) })
   private state = initialUserState()
   private persisted: boolean
   private readonly pending: PendingWrite[] = []
@@ -44,7 +47,11 @@ export class UserStore {
   constructor(private readonly path: string) {
     this.persisted = existsSync(path)
     if (!this.persisted) return
-    try { this.state = parseState(readFileSync(path, 'utf8')) }
+    try {
+      const raw = readFileSync(path, 'utf8')
+      this.state = parseState(raw)
+      this.playbackLines.load(this.state, raw)
+    }
     catch (cause) { throw new Error('STATE_CORRUPT', { cause }) }
   }
   static recovery(path: string): StateRecovery {
@@ -71,18 +78,24 @@ export class UserStore {
   get(): UserState { return structuredClone(this.state) }
 
   async dispatch(action: StateAction): Promise<UserState> {
+    if (!action) throw new Error('INVALID_INPUT')
     if (action?.type === 'history:record') action = { ...action, entry: validateHistory(action.entry) }
+    return this.enqueue(action)
+  }
+
+  // 首帧可能晚于进度落盘，线路更新也必须经过同一个串行写队列。
+  private enqueue(action?: StateAction, lineWork?: string): Promise<UserState> {
     return new Promise((resolve, reject) => {
       const tail = this.pending.at(-1)
       // Adjacent updates for the same work have one final history entry.
-      if (action?.type === 'history:record' && tail?.action.type === 'history:record' &&
+      if (action?.type === 'history:record' && tail?.action?.type === 'history:record' &&
           action.entry.id === tail.action.entry.id && action.entry.episode === tail.action.entry.episode &&
           action.entry.episodeKey === tail.action.entry.episodeKey) {
         const entry = mergeProgress(tail.action.entry, action.entry)
         const watched = entry.at === action.entry.at ? action.watched : tail.action.watched
         tail.action = { type: 'history:record', entry, watched }
         tail.callers.push({ resolve, reject })
-      } else this.pending.push({ action, callers: [{ resolve, reject }] })
+      } else this.pending.push({ action, lineWork, callers: [{ resolve, reject }] })
       if (action?.type !== 'history:record') void this.flush()
       else if (!this.writer) this.progressTimer ??= setTimeout(() => void this.flush(), 150)
     })
@@ -100,20 +113,21 @@ export class UserStore {
   private async writePending() {
     for (let write = this.pending.shift(); write; write = this.pending.shift()) {
       try {
-        const next = reduceUser(this.state, write.action)
-        if (next === this.state) {
+        const next = write.action ? reduceUser(this.state, write.action) : this.state
+        if (write.action ? next === this.state : !this.playbackLines.resume(write.lineWork!)) {
           for (const caller of write.callers) caller.resolve(this.get())
           continue
         }
         try {
-          const contents = JSON.stringify(next)
+          const contents = this.playbackLines.encode(next)
           // 彻底清除时备份也必须使用清除后的快照，防止手动恢复旧记录。
-          const keepPrevious = this.persisted && write.action.type !== 'history:purge'
-          await atomicWriteAsync(`${this.path}.bak`, keepPrevious ? JSON.stringify(this.state) : contents)
+          const keepPrevious = this.persisted && write.action?.type !== 'history:purge'
+          if (write.action) await atomicWriteAsync(`${this.path}.bak`, keepPrevious ? this.playbackLines.encode(this.state) : contents)
           await atomicWriteAsync(this.path, contents)
         } catch (cause) { throw new Error('STATE_WRITE_FAILED', { cause }) }
         this.persisted = true
         this.state = next
+        if (write.action) this.playbackLines.update(next, write.action)
         const snapshot = this.get()
         for (const caller of write.callers) caller.resolve(snapshot)
       } catch (error) {

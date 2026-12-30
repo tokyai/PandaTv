@@ -66,6 +66,7 @@
   .app[data-mobile] .osd,
   .app[data-mobile] .seek__tip,
   .app[data-mobile] .seek__thumb { transform: translateX(-50%); }
+  .app[data-mobile] .seek__buffer-end { transform: translateX(-1px); }
 }
 
 /* Android 7 can still ship with WebView 52. Use its native insets and flex layout. */
@@ -116,7 +117,7 @@
   .app[data-mobile] .player__panel .eps-ranges__tab { flex: none; padding: 8px; }
   .app[data-mobile] .player__source-notice { top: 16%; right: 0; left: 0; }
   .app[data-mobile] .seek__track { background: rgba(255, 255, 255, .2); }
-  .app[data-mobile] .seek__buffer { background: rgba(255, 255, 255, .26); }
+  .app[data-mobile] .seek__buffer { background: rgba(255, 255, 255, .4); }
   .app[data-mobile] .scroll__viewport { overflow-x: hidden; overflow-y: auto; }
   .app[data-mobile] .shelf__track { overflow-x: auto; overflow-y: hidden; }
 }

@@ -7,6 +7,7 @@ import { CombinedPlaybackRoutes } from '../shared/playback-routes'
 import { MobileDoubanService } from './douban'
 import type { FindCredits } from '../main/data/filmography'
 import { offlineCache } from '../shared/offline'
+import { deadline } from '../shared/request-deadline'
 import { loadNativeConfig, nativeAction, storageRead, storageWrite } from './native-bridge'
 import { createMobileWindow, installAndroidInsets } from './window'
 import type { MobilePlaybackService } from './playback'
@@ -19,7 +20,7 @@ import { playbackMetrics } from '../shared/playback-metrics'
 export async function installMobileBridge(): Promise<PandaBridge> {
   const cfg = await loadNativeConfig()
   if (cfg.platform === 'android') installAndroidInsets()
-  const user = mobileUserStore()
+  const { playbackLines, ...user } = mobileUserStore()
   const findCredits: FindCredits = (query, signal) => withPlayback(playback => playback.findCredits(query, signal))
   const douban = new MobileDoubanService(async id => savedListing(await user.get(), id), findCredits)
   void restoreFavoriteListings(user, id => douban.cachedListing(id)).catch(() => console.info('[metadata] Could not restore favorites'))
@@ -35,9 +36,9 @@ export async function installMobileBridge(): Promise<PandaBridge> {
     drpyFlight = undefined
     throw error
   })
-  const getPlayback = () => playbackFlight ??= Promise.all([import('./playback'), getRoutes(), getDrpy()])
+  const getPlayback = () => playbackFlight ??= Promise.all([import('./playback'), getRoutes(), getDrpy(), user.get()])
     .then(([{ MobilePlaybackService }, routes, drpy]) => {
-    const playback = new MobilePlaybackService(douban, new CombinedPlaybackRoutes(routes, drpy), routes.spiders)
+    const playback = new MobilePlaybackService(douban, new CombinedPlaybackRoutes(routes, drpy), routes.spiders, playbackLines)
     playback.onCatalogueUpdate(id => { for (const listener of catalogueListeners) listener(id) })
     return playback
   }).catch(error => {
@@ -125,7 +126,7 @@ export async function installMobileBridge(): Promise<PandaBridge> {
       hotSearches: () => douban.hotSearches(),
       person: id => douban.person(id),
       personWorks: (id, cursor) => douban.personWorks(id, cursor),
-      availability: (id, episode, key, userRetry) => withPlayback(playback => playback.availability(id, episode, key, userRetry)),
+      availability: (id, episode, key, userRetry, mode) => withPlayback(playback => playback.availability(id, episode, key, userRetry, mode)),
       playback: (id, episode, quality, episodeKey) => withPlayback(playback => playback.playback(id, episode, quality, episodeKey)),
       retryPlayback: (id, episode, quality, failure) => withPlayback(playback => playback.retryPlayback(id, episode, quality, failure)),
       sources: (id, episode, episodeKey) => withPlayback(playback => playback.sources(id, episode, episodeKey)),
@@ -237,6 +238,24 @@ export async function installMobileBridge(): Promise<PandaBridge> {
     }
     bridge.offline = offlineCache({
       load: () => storageRead('offline-index'), store: value => storageWrite('offline-index', value),
+      loadSettings: () => storageRead('offline-settings'), storeSettings: value => storageWrite('offline-settings', value),
+      status: async (_checkWifi, interrupted) => {
+        const budget = deadline(undefined, 3000)
+        try {
+          const path = interrupted ? '/__panda/offline-status?sizes=1' : '/__panda/offline-status'
+          const response = await fetch(cfg.origin + path, {
+            headers: { 'X-Panda-Token': cfg.token }, cache: 'no-store', redirect: 'error', signal: budget.signal,
+          })
+          if (!response.ok || !response.headers.get('content-type')?.includes('application/json')) return { wifi: false }
+          const state = await response.json()
+          const freeBytes = Number.isSafeInteger(state.freeBytes) ? state.freeBytes : undefined
+          return { wifi: state.wifi === true, freeBytes, sizes: state.sizes }
+        } finally { budget.dispose() }
+      },
+      resolve: async ({ workId, episode, episodeKey }, quality, signal) => {
+        const playback = await getPlayback()
+        return playback.resolveOffline(workId, episode, quality, signal, episodeKey)
+      },
       allowed: url => url.startsWith(cfg.origin + '/__panda/seg/' + cfg.token + '?'),
       url: local, append: write, remove: key => write(key),
     })

@@ -66,6 +66,17 @@ class LocalProxyServerTest {
     }
 
     @Test
+    fun offlineStatusRequiresSessionAndRejectsUnknownNetworks() {
+        // JVM 夹具没有系统网络服务，不能推断为 Wi-Fi。
+        val path = "/__panda/offline-status"
+        assertEquals(401, request("GET", path).first)
+        val (code, body) = request("GET", path, testKey)
+        assertEquals(200, code)
+        assertTrue(body.contains("\"wifi\":false"))
+        assertTrue(body.contains("\"freeBytes\":"))
+    }
+
+    @Test
     fun offlineFilesRequireSessionAndStreamOnlyTheRequestedBytes() {
         // 用两个分块验证追加、读取、越界和删除，全部写入测试临时目录。
         val path = "/__panda/offline/$testKey/" + "a".repeat(32) + ".mp4"
@@ -75,6 +86,10 @@ class LocalProxyServerTest {
         assertEquals(413, rawRequest(storagePutHead(path, 512 * 1024L + 1)).first)
         assertEquals(204, request("PUT", path, testKey, "abc").first)
         assertEquals(204, request("PUT", path, testKey, "def").first)
+        // 用真实文件长度恢复中断任务，无需读取整个文件。
+        val sizes = request("GET", "/__panda/offline-status?sizes=1", testKey)
+        assertEquals(200, sizes.first)
+        assertTrue(sizes.second.contains("\"" + "a".repeat(32) + "\":6"))
         assertEquals(200 to "abcdef", request("GET", path))
         assertEquals(200 to "", request("HEAD", path))
 

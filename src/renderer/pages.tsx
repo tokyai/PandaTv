@@ -1,4 +1,4 @@
-import { lazy, memo, startTransition, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { lazy, memo, startTransition, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react'
 import { Switch } from '@base-ui/react/switch'
 import type { ChannelFilters, ChannelQuery, ChannelSort, HistoryEntry, HomeFeed, MediaItem, MediaType, Page, RankBoard, Settings } from '../contract/types'
 import { DEFAULT_DANMU, QUALITIES, SPEEDS } from '../contract/constants'
@@ -14,7 +14,7 @@ import { errorText, useCatalogueRevision, useConfirm, useNotify, useRemote, useU
 import { back, dismissBackLayer, go, useBackHandler, useRoute } from './router'
 import { playbackPreferences } from './playback-preferences'
 import { pageMemory, pageMemoryKey } from './page-memory'
-import { usePagedLibrary } from './library'
+import { collectionCatalogue, collectionStatus, indexCollectionHistory, usePagedLibrary } from './library'
 import { isMobilePlatform, type FormFactor } from './device'
 import { RouteSettings } from './RouteSettings'
 import { PairingSettings, CollectionEditor, OfflineLibrary } from './LibraryTools'
@@ -789,12 +789,14 @@ function useCatalogueQuery<T>(id: string, load: (userRetry: boolean) => Promise<
   const revision = useCatalogueRevision(id)
   // A refresh publishes its own revision. Only the button press may bypass the cache.
   const retry = useRef(false)
-  const result = useRemote(() => {
+  const result = useRemote(async () => {
     const requested = retry.current
     retry.current = false
-    return load(requested)
+    return { id, catalogue: await load(requested) }
   }, [id, revision], true)
-  return { ...result, reload: () => { retry.current = true; result.reload() } }
+  // 只在同一部作品刷新时保留旧目录，防止快速切换详情时串到另一部收藏。
+  const data = result.data?.id === id ? result.data.catalogue : undefined
+  return { ...result, data, reload: () => { retry.current = true; result.reload() } }
 }
 
 /** Profile and credits load independently. A profile retry should preserve the open work cards. */
@@ -904,33 +906,72 @@ function HistorySync({ setting = false }: { setting?: boolean }) {
   </button>
 }
 
-export function LibraryPage({ historyTab }: { historyTab: boolean }) {
+/** 「我的」各标签共用标题栏，离线页只挂载本机缓存列表。 */
+export function LibraryPage() {
   const route = useRoute()
+  const historyTab = route.path === '/me/history'
+  const offlineTab = route.path === '/me/offline'
+  const tabs = [{ value: '/me', label: t.me.favorites }, { value: '/me/history', label: t.me.history }]
+  if (window.panda.offline || offlineTab) tabs.push({ value: '/me/offline', label: '离线缓存' })
+  const current = tabs.find(tab => tab.value === route.path) ?? tabs[0]
   const { state, dispatch } = useUser()
   const confirm = useConfirm()
   const notify = useNotify()
-  const [folder, setFolder] = useState('')
-  const folders = new Set(['想看', '在看', '已看完'])
-  for (const row of Object.values(state.collections ?? {})) if (row.folder) folders.add(row.folder)
-  const favorites = state.favorites.filter(id => !folder || state.collections?.[id]?.folder === folder)
-  const ids = historyTab ? state.history.map(entry => entry.id) : favorites
   const clear = async () => {
     if (!await confirm({ title: t.me.clearHistoryTitle, confirm: t.action.clear, danger: true })) return
     try { await dispatch({ type: 'history:clear' }); notify(t.toast.cleared) } catch (error) { notify(errorText(error)) }
   }
-  return <main className="page"><h1 className="sr-only">{historyTab ? t.me.history : t.me.favorites}</h1><header className="page__head"><Tabs variant="title" value={historyTab ? 'history' : 'favorites'} items={[{ value: 'favorites', label: t.me.favorites }, { value: 'history', label: t.me.history }]} onChange={value => go(value === 'history' ? '/me/history' : '/me', { replace: true })} />
-    <div className="page__tools">{historyTab && <HistorySync />}{historyTab && state.history.length > 0 && <button className="text-btn" onClick={() => void clear()}>{t.action.clear}</button>}</div></header>
-    {!historyTab && state.favorites.length > 0 && <div className="play-options library-folders">
-      <button aria-pressed={!folder} onClick={() => setFolder('')}>全部</button>
-      {Array.from(folders).map(name => <button key={name} aria-pressed={folder === name} onClick={() => setFolder(name)}>{name}</button>)}
+  const header = <>
+    <h1 className="sr-only">{current.label}</h1>
+    <header className="page__head">
+      <Tabs variant="title" value={current.value} items={tabs} onChange={path => go(path, { replace: true })} />
+      {historyTab && <div className="page__tools"><HistorySync />
+        {state.history.length > 0 && <button className="text-btn" onClick={() => void clear()}>{t.action.clear}</button>}
+      </div>}
+    </header>
+  </>
+  if (offlineTab) return <main className="page">{header}
+    {window.panda.offline ? <OfflineLibrary /> : <EmptyState icon="download" text="当前设备不支持离线缓存" />}
+  </main>
+
+  const folders = new Set(['想看', '在看', '已看完'])
+  for (const row of Object.values(state.collections ?? {})) if (row.folder) folders.add(row.folder)
+  const folder = route.query.get('folder') ?? ''
+  const updatesOnly = !historyTab && route.query.get('updates') === '1'
+  function filterFavorites(name: string, updates: boolean) {
+    const query = new URLSearchParams()
+    if (name) query.set('folder', name)
+    if (updates) query.set('updates', '1')
+    const search = query.toString()
+    go(route.path + (search ? '?' + search : ''), { replace: true })
+  }
+  function selectFolder(event: MouseEvent<HTMLButtonElement>) {
+    filterFavorites(event.currentTarget.value, updatesOnly)
+  }
+  const favorites = state.favorites.filter(id => !folder || state.collections?.[id]?.folder === folder)
+  const ids = historyTab ? state.history.map(entry => entry.id) : favorites
+  // 「有更新」只过滤已加载卡片，同一分类共用分页，滚动位置由路由分别记录。
+  const cacheQuery = new URLSearchParams(route.query)
+  cacheQuery.delete('updates')
+  const cacheKey = pageMemoryKey(route.path, cacheQuery)
+  return <main className="page">{header}
+    {!historyTab && state.favorites.length > 0 && <div className="play-options library-folders collection-filters">
+      <button className="collection-filter" aria-pressed={updatesOnly} onClick={() => filterFavorites(folder, !updatesOnly)}>
+        <Icon name={updatesOnly ? 'check' : 'bell'} size="sm" />有更新
+      </button>
+      <button value="" aria-pressed={!folder} onClick={selectFolder}>全部</button>
+      {Array.from(folders).map(name => <button key={name} value={name} aria-pressed={folder === name} onClick={selectFolder}>{name}</button>)}
     </div>}
-    <LibraryResults key={route.key} cacheKey={pageMemoryKey(route.path, route.query)} ids={ids} historyTab={historyTab} history={state.history} />
+    <LibraryResults key={cacheKey} cacheKey={cacheKey} ids={ids} historyTab={historyTab} updatesOnly={updatesOnly} folder={folder} />
   </main>
 }
 
-function LibraryResults({ ids, historyTab, history, cacheKey }: { ids: string[]; historyTab: boolean; history: HistoryEntry[]; cacheKey: string }) {
+function LibraryResults({ ids, historyTab, updatesOnly, folder, cacheKey }: {
+  ids: string[]; historyTab: boolean; updatesOnly: boolean; folder: string; cacheKey: string
+}) {
   const mobile = isMobilePlatform(window.panda?.app.platform)
-  const { dispatch } = useUser()
+  const { state, dispatch } = useUser()
+  const { history, episodeHistory, collections } = state
   const notify = useNotify()
   const removeFavorite = async (id: string) => {
     try { await dispatch({ type: 'favorite:remove', id }); notify(t.toast.unfavorited) }
@@ -948,21 +989,61 @@ function LibraryResults({ ids, historyTab, history, cacheKey }: { ids: string[];
     if (target) { target.focus({ preventScroll: true }); retryTarget.current = undefined }
   }, [result.items])
   useEffect(() => {
-    if (!result.hasMore || result.loading || result.error || !sentinel.current) return
+    // 筛选后可能整页都没有匹配项，不能让空列表的观察器连续拉完整个片库。
+    if (updatesOnly || !result.hasMore || result.loading || result.error || !sentinel.current) return
     const observer = new IntersectionObserver(entries => { if (entries.some(entry => entry.isIntersecting ?? entry.intersectionRatio > 0)) more.current() }, { rootMargin: '300px' })
     observer.observe(sentinel.current)
     return () => observer.disconnect()
-  }, [result.hasMore, result.loading, result.error])
+  }, [updatesOnly, result.hasMore, result.loading, result.error])
   const [query, setQuery] = useState('')
   const [kind, setKind] = useState('')
   const [days, setDays] = useState(0)
+  const progress = useMemo(() => {
+    if (!historyTab) return indexCollectionHistory(history, episodeHistory)
+  }, [historyTab, history, episodeHistory])
+  const favorites: ReactNode[] = []
+  if (progress) {
+    for (const item of result.items) {
+      const saved = collections?.[item.id]
+      const current = collectionCatalogue(item) ?? saved?.latest ?? saved?.baseline
+      const watched = progress.get(item.id)
+      const status = current && collectionStatus(current, saved, watched)
+      if (updatesOnly && !status?.added) continue
+      favorites.push(<div key={item.id} className="collection-card">
+        <MediaCard item={item} />
+        <CollectionEditor item={item} status={status} progress={watched} />
+      </div>)
+    }
+  }
   const byId = new Map(result.items.map(item => [item.id, item]))
-  const visible = history.filter(entry => {
+  const visible = historyTab ? history.filter(entry => {
     const item = byId.get(entry.id)
     if (!item || (kind && item.type !== kind)) return false
     if (days && Date.now() - entry.at > days * 86400000) return false
     return item.title.toLowerCase().includes(query.trim().toLowerCase())
-  })
+  }) : []
+  let content: ReactNode
+  if (!result.loaded && result.loading) {
+    content = <SkeletonGrid wide={historyTab} />
+  } else if (!ids.length) {
+    const empty = folder && state.favorites.length ? '此分类还没有收藏' : t.me.emptyFavorites
+    content = <EmptyState icon={historyTab ? 'history' : 'bookmark'} text={historyTab ? t.me.emptyHistory : empty} />
+  } else if (historyTab) {
+    const groups: ReactNode[] = []
+    for (const group of groupHistory(visible)) {
+      groups.push(<section className="group" key={group.label}>
+        <h2 className="group__label">{group.label}</h2>
+        <div className="grid grid--wide">{group.items.map(entry => <ContinueCard history={entry} item={byId.get(entry.id)!} key={entry.id} />)}</div>
+      </section>)
+    }
+    content = groups
+  } else if (favorites.length) {
+    content = <div className="grid grid--poster collection-grid">{favorites}</div>
+  } else if (updatesOnly && !result.loading && !result.error && result.items.length) {
+    content = <p className="collection-empty" role="status">
+      {result.hasMore ? '已加载的收藏暂无更新，可继续加载。' : '暂未发现更新。关闭「有更新」后，可在单部作品下检查更新。'}
+    </p>
+  }
   const positions = new Map(ids.map((id, index) => [id, index]))
   const failureText = (code: string) => code === 'NOT_FOUND' ? extra.notFound : code === 'TIMEOUT' ? extra.timeout : code === 'NETWORK' ? t.state.offline : code === 'RATE_LIMITED' ? extra.rateLimited : extra.unavailable
   return <>
@@ -977,7 +1058,7 @@ function LibraryResults({ ids, historyTab, history, cacheKey }: { ids: string[];
       </select>
     </div>}
     {historyTab && result.items.length > 0 && !visible.length && <p>当前没有匹配的记录</p>}
-    {!result.loaded && result.loading ? <SkeletonGrid wide={historyTab} /> : result.items.length ? historyTab ? groupHistory(visible).map(group => <section className="group" key={group.label}><h2 className="group__label">{group.label}</h2><div className="grid grid--wide">{group.items.map(entry => <ContinueCard history={entry} item={byId.get(entry.id)!} key={entry.id} />)}</div></section>) : <div className="grid grid--poster">{result.items.map(item => <div key={item.id}><MediaCard item={item} /><CollectionEditor item={item} /></div>)}</div> : !ids.length ? <EmptyState icon={historyTab ? 'history' : 'bookmark'} text={historyTab ? t.me.emptyHistory : t.me.emptyFavorites} /> : null}
+    {content}
     {result.failures.length > 0 && <section className="setgroup library-failures"><h2 className="setgroup__label">{extra.partialMetadata}</h2>{result.failures.map(failure => {
       const position = positions.get(failure.id)
       if (position === undefined) return null
@@ -994,7 +1075,10 @@ function LibraryResults({ ids, historyTab, history, cacheKey }: { ids: string[];
       </div>
     })}</section>}
     {Boolean(result.error) && <ErrorState error={result.error} retry={result.more} />}
-    {result.loaded && result.loading ? <Spinner /> : result.hasMore && !result.error ? <div className="library-more" ref={sentinel}><button className="btn" onClick={result.more}>{extra.loadMore}</button></div> : ids.length > 0 && result.loaded && !result.error && result.failures.length === 0 ? <p className="list-end">{t.channel.end}</p> : null}
+    {result.loaded && result.loading && <Spinner />}
+    {!result.loading && result.hasMore && !result.error && <div className="library-more" ref={sentinel}><button className="btn" onClick={result.more}>{extra.loadMore}</button></div>}
+    {!result.loading && !result.hasMore && result.loaded && !result.error && !result.failures.length &&
+      (historyTab ? visible.length > 0 : favorites.length > 0) && <p className="list-end">{t.channel.end}</p>}
   </>
 }
 
@@ -1164,9 +1248,11 @@ export const SettingsPage = memo(function SettingsPage({ tablet }: { tablet: boo
     {!tablet && <header className="page__head"><h1 className="page__title">{t.settings.title}</h1></header>}
     <div className="settings__body">
     <PlaybackSettings mobile={mobile} />
-    {window.panda.offline && <OfflineLibrary />}
     <section className="setgroup">
       <h2 className="setgroup__label">{mobile && <Icon name="history" size="sm" />}{t.settings.data}</h2>
+      {window.panda.offline && <a className="setrow offline-link" href="#/me/offline">
+        <span className="setrow__label">离线缓存</span><Icon name="chevron-right" size="sm" />
+      </a>}
       <HistorySync setting />
       {window.panda.pairing && <PairingSettings />}
       <div className="setrow">

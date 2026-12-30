@@ -14,7 +14,10 @@ let searchRequest = 0
 const bridge: PandaBridge = {
   offline: {
     list: () => call('offline.list'), save: (title, url) => call('offline.save', title, url),
-    remove: key => call('offline.remove', key), cancel: () => call('offline.cancel'),
+    savePosition: (key, position) => call('offline.savePosition', key, position),
+    settings: () => call('offline.settings'), configure: settings => call('offline.configure', settings),
+    enqueue: items => call('offline.enqueue', items), retry: key => call('offline.retry', key),
+    remove: key => call('offline.remove', key), cancel: key => call('offline.cancel', key),
   },
   pairing: { fingerprint: () => call('history.pairId'), replace: code => call('history.replacePair', code) },
   syncHistory: () => call('history.sync'),
@@ -54,7 +57,7 @@ const bridge: PandaBridge = {
     titleHints: q => call('data.titleHints', q),
     playback: (id, episode, quality, key) => call('data.playback', id, episode, quality, key),
     retryPlayback: (id, episode, quality, failure) => call('data.retryPlayback', id, episode, quality, failure),
-    availability: (id, preferredEpisode, key, userRetry) => call('data.availability', id, preferredEpisode, key, userRetry),
+    availability: (id, preferredEpisode, key, userRetry, mode) => call('data.availability', id, preferredEpisode, key, userRetry, mode),
     sources: (id, episode, key) => call('data.sources', id, episode, key),
     playbackRules: () => call('playback.rules'),
     prepareSwitch: (id, episode, options) => call('playback.prepareSwitch', id, episode, options),

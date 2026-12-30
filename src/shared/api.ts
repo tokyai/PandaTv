@@ -36,7 +36,7 @@ export type PersonInfo = { id: string; name: string; photo?: string }
 export type PlaySources = { current?: string; manual?: boolean; list: { key: string; name: string }[] }
 export type WindowState = { maximized: boolean; fullscreen: boolean; fullscreenLocked?: boolean }
 export type StateAction =
-  | { type: 'favorite'; id: string; count?: number; catalogue?: CatalogueIdentity }
+  | { type: 'favorite'; id: string; count?: number; baseline?: CollectionInfo['baseline']; catalogue?: CatalogueIdentity }
   | { type: 'favorite:remove'; id: string }
   | { type: 'favorite:restore'; listings: Record<string, CatalogueIdentity> }
   | { type: 'history:record'; entry: HistoryEntry; watched?: HistoryEntry }
@@ -73,21 +73,51 @@ export type MobileCast = {
   stop(id: string): Promise<void>
 }
 
-export interface OfflineItem {
+export interface OfflineEpisode {
+  title: string
+  workId: string
+  workTitle: string
+  episode: number
+  episodeKey?: string
+}
+/** 当前集可以复用已授权的本机地址，其余集在出队时解析。地址只在内存中使用。 */
+export interface OfflineRequest extends OfflineEpisode {
+  url?: string
+  quality?: Quality
+}
+export interface OfflineSettings {
+  limitGiB: number
+  wifiOnly: boolean
+  /** 仅由当前运行环境提供，不随用户设置写入磁盘。 */
+  wifiSupported?: boolean
+}
+export type OfflineFailure = 'wifi' | 'space' | 'size' | 'format' | 'source' | 'storage'
+export interface OfflineItem extends Partial<OfflineEpisode> {
   key: string
   title: string
   bytes: number
   complete: boolean
+  /** 已完成文件的本机续播秒数，旧缓存和已看完的文件没有此字段。 */
+  position?: number
   active?: boolean
+  queued?: boolean
+  failure?: OfflineFailure
   url?: string
 }
 
 export interface PandaBridge {
   offline?: {
     list(): Promise<OfflineItem[]>
+    /** 仅更新已有完整缓存，传 0 清除断点。 */
+    savePosition(key: string, position: number): Promise<void>
+    settings(): Promise<OfflineSettings>
+    configure(settings: OfflineSettings): Promise<void>
+    /** 用户已逐集确认。返回实际新增数，重复项跳过，超出条数限制时整批不入队。 */
+    enqueue(items: OfflineRequest[]): Promise<number | 'full'>
+    retry(key: string): Promise<void>
     save(title: string, url: string): Promise<'saved' | 'cancelled'>
     remove(key: string): Promise<void>
-    cancel(): Promise<void>
+    cancel(key?: string): Promise<void>
   }
   pairing?: {
     fingerprint(): Promise<string | null>
@@ -109,7 +139,8 @@ export interface PandaBridge {
     person(id: string): Promise<PersonInfo>
     /** Everything the person worked on, best rated first, a page at a time. */
     personWorks(id: string, cursor?: string): Promise<Page<MediaItem>>
-    availability(id: string, preferredEpisode?: number, episodeKey?: string, userRetry?: boolean): Promise<Availability>
+    /** 收藏判断须等待所有线路合并；主动检查还要刷新已成功的目录。 */
+    availability(id: string, preferredEpisode?: number, episodeKey?: string, userRetry?: boolean, mode?: 'collection'): Promise<Availability>
     retryPlayback(id: string, episode: number, quality?: Quality, failure?: 'probe' | 'stall'): Promise<Playback>
     /** Which sources carry the episode; the player offers them when there is more than one. */
     sources(id: string, episode: number, episodeKey?: string): Promise<PlaySources>

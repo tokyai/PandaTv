@@ -183,8 +183,10 @@ function isBrowseTab(path: string) {
   return path === '/' || path.startsWith('/channel/')
 }
 
+const libraryPaths = ['/me', '/me/favorites', '/me/history', '/me/offline']
+
 function isPersonalTab(path: string) {
-  return ['/me', '/me/favorites', '/me/history', '/settings'].includes(path)
+  return libraryPaths.includes(path) || path === '/settings'
 }
 
 function Topbar({ path, query, routeKey, scrolled, hidden, formFactor, onSearchOpenChange }: { path: string; query: string; routeKey: string; scrolled: boolean; hidden: boolean; formFactor: FormFactor; onSearchOpenChange(open: boolean): void }) {
@@ -520,7 +522,7 @@ function AppContent() {
   else if (detailing) page = <DetailPage id={detailing[1]} key={route.path} />
   else if (/^\/person\/\d+$/.test(route.path)) page = <PersonPage id={route.path.slice(8)} key={route.path} />
   else if (route.path === '/search') page = searchQuery ? <SearchPage key={searchQuery} query={searchQuery} formFactor={formFactor} /> : <SearchHome />
-  else if (['/me', '/me/favorites', '/me/history'].includes(route.path)) page = <LibraryPage historyTab={route.path === '/me/history'} />
+  else if (libraryPaths.includes(route.path)) page = <LibraryPage />
   else if (route.path === '/settings') page = <SettingsPage tablet={formFactor === 'tablet'} />
   else page = <main className="page"><EmptyState text={extra.pageNotFound}><a className="btn" href="#/">{t.nav.home}</a></EmptyState></main>
   const fullStage = (Boolean(playing) || mobileWatch) && user.ready && !user.error

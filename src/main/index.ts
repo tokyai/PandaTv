@@ -18,16 +18,18 @@ import { CombinedPlaybackRoutes } from '../shared/playback-routes'
 import { loadRuleCalibration } from './health/config'
 import { SourceHealthStore } from './health/store'
 import { OffsetCache } from './playback/offset-cache'
-import { appendFile, readFile, rm } from 'node:fs/promises'
+import { appendFile, readFile, rm, stat, statfs } from 'node:fs/promises'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { offlineCache } from '../shared/offline'
 import { historyPairing } from '../shared/paired-history'
 import { atomicWriteAsync, UserStore } from './state'
 import { LanHistory } from './lan-history'
 import { historyExchange } from '../shared/lan-history'
 import { restoreFavoriteListings, savedListing } from '../shared/user-state'
-import { invokeData, rpc, type Services } from './ipc'
+import { hints, invokeData, rpc, type Services } from './ipc'
 import { checkUpdate, cleanupUpdateCache, downloadUpdate, launchUpdateInstaller, RELEASE_PAGE, type UpdateAsset } from './updates'
-import type { DesktopPlatform } from '../shared/api'
+import type { DesktopPlatform, OfflineRequest, OfflineSettings } from '../shared/api'
 
 if (process.env.PANDA_USER_DATA_DIR) app.setPath('userData', resolve(process.env.PANDA_USER_DATA_DIR))
 app.setName('Panda')
@@ -191,6 +193,24 @@ async function loadRenderer(window: BrowserWindow) {
     if (!contents.isDestroyed()) contents.removeListener('did-finish-load', didFinish)
   }
 }
+async function readOfflineFile(path: string) {
+  try { return await readFile(path, 'utf8') }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
+  }
+}
+
+async function offlineWifi() {
+  // 只查询默认互联网连接的类型。无线网卡存在、网络在线都不能证明流量走 Wi-Fi。
+  if (process.platform !== 'win32' || !process.env.SystemRoot) return false
+  const shell = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  const command = '[Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile().IsWlanConnectionProfile'
+  const result = await promisify(execFile)(shell, ['-NoProfile', '-NonInteractive', '-Command', command],
+    { windowsHide: true, timeout: 3000 })
+  return result.stdout.trim() === 'True'
+}
+
 async function createWindow() {
   const updatesDir = join(app.getPath('userData'), 'updates')
   void cleanupUpdateCache(updatesDir)
@@ -208,15 +228,28 @@ async function createWindow() {
   } })
   await proxy.start()
   const offlineIndex = join(offlineDir, 'index.json')
+  const offlineSettings = join(offlineDir, 'settings.json')
   const offline = offlineCache({
-    load: async () => {
-      try { return await readFile(offlineIndex, 'utf8') }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
-        throw error
-      }
-    },
+    wifiSupported: process.platform === 'win32' && Boolean(process.env.SystemRoot),
+    load: () => readOfflineFile(offlineIndex),
     store: text => atomicWriteAsync(offlineIndex, text),
+    loadSettings: () => readOfflineFile(offlineSettings),
+    storeSettings: text => atomicWriteAsync(offlineSettings, text),
+    status: async (checkWifi, interrupted) => {
+      const stats = await statfs(app.getPath('userData'))
+      const sizes: Record<string, number> = {}
+      for (const key of interrupted ?? []) {
+        try { sizes[key] = (await stat(join(offlineDir, key + '.mp4'))).size }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+        }
+      }
+      return { wifi: checkWifi && await offlineWifi(), freeBytes: stats.bavail * stats.bsize, sizes }
+    },
+    resolve: async ({ workId, episode, episodeKey }, quality, signal) => {
+      const item = await services.data.subject(workId, signal)
+      return services.playback.resolveOffline(item, episode, quality, hints(services.data, workId), signal, episodeKey)
+    },
     url: key => proxy!.offlineUrl(key),
     allowed: url => Boolean(proxy!.ownsMedia(url)),
     append: (key, bytes) => appendFile(join(offlineDir, key + '.mp4'), bytes, { mode: 0o600 }),
@@ -291,6 +324,7 @@ async function createWindow() {
     routes: routeSettings,
     drpy,
     playback: new PlaybackService({ proxy, loadDefaultRules: () => sourceRules.load(), health, routes,
+      playbackLines: () => getUser().playbackLines,
       loadSuggestionRules: () => sourceRules.loadForSuggestions(),
       onSourceFailure: (source, reason, ms) => console.info('[source]', source, reason, ms + 'ms'),
       onCatalogueUpdate: id => mainWindow?.webContents.send('panda:catalogue', id),
@@ -346,13 +380,21 @@ async function createWindow() {
   mainWindow.webContents.on('will-navigate', (event, url) => { if (!trustedUrl(url)) event.preventDefault() })
   mainWindow.webContents.on('will-attach-webview', event => event.preventDefault())
   ipcMain.handle('panda:invoke', async (event, method: unknown, args: unknown) => {
-    if (!trusted(event) || typeof method !== 'string' || method.length > 40 || !Array.isArray(args) || args.length > 4) return { ok: false, error: { code: 'INVALID_INPUT', message: extra.invalidInput } }
+    const maxArgs = method === 'data.availability' ? 5 : 4
+    if (!trusted(event) || typeof method !== 'string' || method.length > 40 || !Array.isArray(args) || args.length > maxArgs) {
+      return { ok: false, error: { code: 'INVALID_INPUT', message: extra.invalidInput } }
+    }
     return rpc(async () => {
       switch (method) {
         case 'offline.list': return offline.list()
+        case 'offline.savePosition': return offline.savePosition(args[0] as string, args[1] as number)
+        case 'offline.settings': return offline.settings()
+        case 'offline.configure': return offline.configure(args[0] as OfflineSettings)
+        case 'offline.enqueue': return offline.enqueue(args[0] as OfflineRequest[])
+        case 'offline.retry': return offline.retry(args[0] as string)
         case 'offline.save': return offline.save(args[0] as string, args[1] as string)
         case 'offline.remove': return offline.remove(args[0] as string)
-        case 'offline.cancel': return offline.cancel()
+        case 'offline.cancel': return offline.cancel(args[0] as string | undefined)
         case 'history.pairId': return pairing.fingerprint()
         case 'history.replacePair':
           if (getUser().get().settings.lanHistory) throw new Error('INVALID_INPUT')

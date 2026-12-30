@@ -51,6 +51,9 @@ export async function mobileFixture(page: Page, platform: 'android' | 'ios' | 'i
     if (path === '/__panda/config.json') {
       return route.fulfill({ json: { platform, origin, version: '1.2.5', ...device, token: 'test-token' } })
     }
+    if (!native && path === '/__panda/offline-status') {
+      return route.fulfill({ json: { wifi: true, freeBytes: 10 * 1024 ** 3 } })
+    }
     if (path.startsWith('/__panda/storage/')) {
       const key = decodeURIComponent(path.substring('/__panda/storage/'.length))
       if (request.method() === 'GET') {

@@ -44,6 +44,19 @@ final class PandaShellTests: XCTestCase {
     }
   }
 
+  func testOfflineStatusRequiresSession() throws {
+    // 只有当前会话可读，网络状态由系统路径决定。
+    let url = try XCTUnwrap(URL(string: "\(server.origin)/__panda/offline-status"))
+    var request = URLRequest(url: url)
+    XCTAssertEqual(try syncRequest(request).1.statusCode, 401)
+    request.setValue(testKey, forHTTPHeaderField: "X-Panda-Token")
+    let (data, response) = try syncRequest(request)
+    XCTAssertEqual(response.statusCode, 200)
+    let status = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    XCTAssertNotNil(status["wifi"] as? Bool)
+    XCTAssertNotNil(status["freeBytes"] as? NSNumber)
+  }
+
   func testOfflineFileRequiresSessionAndSupportsByteRanges() throws {
     // 在临时私有目录中验证鉴权、追加和删除。
     let name = String(repeating: "a", count: 32) + ".mp4"
@@ -56,6 +69,15 @@ final class PandaShellTests: XCTestCase {
     XCTAssertEqual(try syncRequest(write).1.statusCode, 204)
     write.httpBody = Data("def".utf8)
     XCTAssertEqual(try syncRequest(write).1.statusCode, 204)
+
+    // 中断任务的占用以私有目录里已经落盘的字节为准。
+    let sizesURL = try XCTUnwrap(URL(string: "\(server.origin)/__panda/offline-status?sizes=1"))
+    var status = URLRequest(url: sizesURL)
+    status.setValue(testKey, forHTTPHeaderField: "X-Panda-Token")
+    let (body, _) = try syncRequest(status)
+    let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+    let sizes = try XCTUnwrap(fields["sizes"] as? [String: Int])
+    XCTAssertEqual(sizes[String(repeating: "a", count: 32)], 6)
 
     // HEAD 只返回长度，播放器拖动时只读取指定区间。
     var read = URLRequest(url: url)

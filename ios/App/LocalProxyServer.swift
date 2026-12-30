@@ -90,6 +90,7 @@ final class LocalProxyServer {
   private let queue = DispatchQueue(label: "app.panda.ios.proxy", qos: .userInitiated, attributes: .concurrent)
   private let stateLock = NSLock()
   private let offlineLock = NSLock()
+  private let offlineNetwork = NWPathMonitor()
   private let airPlayLock = NSLock()
   private var airPlay: AirPlayRelay?
   private var playlists: [String: String] = [:]
@@ -160,9 +161,12 @@ final class LocalProxyServer {
     }
 #endif
     try? FileManager.default.createDirectory(at: self.storageRoot, withIntermediateDirectories: true)
+    // 跟随本机代理生命周期监测默认网络，尚未收到路径时按不可用处理。
+    offlineNetwork.start(queue: queue)
   }
 
   deinit {
+    offlineNetwork.cancel()
     stop()
   }
 
@@ -411,6 +415,14 @@ final class LocalProxyServer {
       }
       let isMP4 = req.queryItems["format"] == "mp4"
       handleSegmentProxy(req, on: connection, streaming: isMP4 || req.method == "HEAD", mediaType: isMP4 ? "video/mp4" : nil)
+      return
+    }
+    if req.path == "/__panda/offline-status" && req.method == "GET" {
+      guard isAuthorizedHeader(req) else {
+        sendResponse(connection, status: 401, headers: [:], body: Data())
+        return
+      }
+      sendOfflineStatus(includeSizes: req.queryItems["sizes"] == "1", on: connection)
       return
     }
     if req.path.hasPrefix("/__panda/offline/") {
@@ -1119,6 +1131,31 @@ final class LocalProxyServer {
         }
       })
     }
+  }
+
+  // 只返回缓存所需的网络类型判断和可用字节，不暴露接口名称、地址或本机目录。
+  private func sendOfflineStatus(includeSizes: Bool, on connection: NWConnection) {
+    let path = offlineNetwork.currentPath
+    let wifi = path.status == .satisfied && path.usesInterfaceType(.wifi) && !path.usesInterfaceType(.cellular)
+    var status: [String: Any] = ["wifi": wifi]
+    let attributes = try? FileManager.default.attributesOfFileSystem(forPath: storageRoot.path)
+    status["freeBytes"] = attributes?[.systemFreeSize]
+    // 只在恢复中断任务时读取文件元数据，正常网络检查不扫描缓存目录。
+    if includeSizes {
+      let folder = storageRoot.appendingPathComponent("offline")
+      let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey])
+      var sizes: [String: Int] = [:]
+      for file in files ?? [] where file.pathExtension == "mp4" {
+        let key = file.deletingPathExtension().lastPathComponent
+        guard key.utf8.count == 32, key.allSatisfy({ "0123456789abcdef".contains($0) }) else { continue }
+        sizes[key] = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize
+      }
+      status["sizes"] = sizes
+    }
+    let data = (try? JSONSerialization.data(withJSONObject: status)) ?? Data("{}".utf8)
+    sendResponse(connection, status: 200, headers: [
+      "Content-Type": "application/json", "Cache-Control": "no-store",
+    ], body: data)
   }
 
   // 系统播放器只能携带会话路径，修改文件还必须通过请求头鉴权。

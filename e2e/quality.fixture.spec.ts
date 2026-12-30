@@ -377,6 +377,94 @@ test('macOS traffic lights keep clear of the desktop topbar and player back cont
   expect(await macInset('.player__top')).toBeGreaterThanOrEqual(88)
 })
 
+async function openStallingStream() {
+  const { page, network } = desktop
+  network.state.sources = { a: 'json', b: 'offline', c: 'normal' }
+  network.state.segmentDelayMs = 3050
+  await openFixturePlayer(page)
+  const prompt = page.getByRole('group', { name: '降低画质建议' })
+  await expect(prompt).not.toBeVisible()
+  await expect(prompt).toBeVisible({ timeout: 45000 })
+  const position = await page.locator('.player__video').evaluate((video: HTMLVideoElement) => video.currentTime)
+  expect(position).toBeGreaterThan(5)
+  return { prompt, position }
+}
+
+test('weak network offers a real lower quality after separate stalls and preserves the playhead', async function () {
+  const { page, network } = desktop
+  const { prompt, position } = await openStallingStream()
+  network.state.segmentDelayMs = 0
+  await prompt.getByRole('button', { name: '切到 720P' }).click()
+  await expect(prompt).not.toBeVisible()
+  await expect(page.locator('.player__video')).toHaveJSProperty('videoWidth', 1280)
+  const resumed = await page.locator('.player__video').evaluate((video: HTMLVideoElement) => video.currentTime)
+  expect(resumed).toBeGreaterThanOrEqual(position - 1)
+  await playing(page, position + 1)
+  await clickPlayerControl(page, '下一集')
+  await playing(page)
+  await expect(page.locator('.player__video')).toHaveJSProperty('videoWidth', 1920)
+})
+
+test('weak network dismissal suppresses repeated stalls without changing quality', async () => {
+  const { page } = desktop
+  const { prompt, position } = await openStallingStream()
+  await prompt.getByRole('button', { name: '本次不再提示' }).click()
+  await playing(page, position + 8, 30000)
+  await expect(prompt).not.toBeVisible()
+  await expect(page.locator('.player__video')).toHaveJSProperty('videoWidth', 1920)
+})
+
+async function expectSelectedLanguage(audio: string, subtitle: string) {
+  const { page } = desktop
+  await clickPlayerControl(page, '播放工具')
+  const tools = page.locator('.play-tools')
+  await expect(tools.locator('select[aria-label="音轨"] option:checked')).toHaveText(audio)
+  await expect(tools.locator('select[aria-label="字幕"] option:checked')).toHaveText(subtitle)
+}
+
+async function activeSubtitle() {
+  return desktop.page.locator('.player__video').evaluate(function (video: HTMLVideoElement) {
+    return Array.from(video.textTracks).find(track => track.mode === 'showing')?.language
+  })
+}
+
+test('language tracks follow reordered HLS episodes and manual lines before opening tools', async function () {
+  const { page, network } = desktop
+  network.state.languageTracks = true
+  await openFixturePlayer(page)
+  await clickPlayerControl(page, '播放工具')
+  const tools = page.locator('.play-tools')
+  await tools.getByLabel('音轨', { exact: true }).selectOption({ label: '英文' })
+  await tools.getByLabel('字幕', { exact: true }).selectOption({ label: '英文' })
+  await tools.getByRole('button', { name: '关闭播放工具' }).click()
+  await expect.poll(function () { return network.calls.some(call => call.path === '/sub-en.vtt') }).toBe(true)
+  const first = network.calls.length
+  await clickPlayerControl(page, '下一集')
+  await expect(page).toHaveURL(/#\/play\/db-2001\/2$/)
+  await playing(page)
+  await expect.poll(activeSubtitle).toBe('en')
+  await expect.poll(function () { return network.calls.slice(first).some(call => call.path === '/audio-en.m3u8') }).toBe(true)
+  await expectSelectedLanguage('英文', '英文')
+  await tools.getByLabel('字幕', { exact: true }).selectOption({ label: '关闭字幕' })
+  await tools.getByRole('button', { name: '关闭播放工具' }).click()
+  await choose(page, '线路', '线路乙')
+  await expect(page.locator('.player__video')).toHaveJSProperty('videoWidth', 1280)
+  await playing(page)
+  await expect.poll(activeSubtitle).toBeUndefined()
+  await expectSelectedLanguage('英文', '关闭字幕')
+  await tools.locator('input[type=file]').setInputFiles({
+    name: 'local.srt', mimeType: 'application/x-subrip', buffer: Buffer.from('1\n00:00:00,000 --> 00:00:29,000\n本集字幕'),
+  })
+  await expect(tools.locator('select[aria-label="字幕"] option:checked')).toHaveText('外挂字幕')
+  await tools.getByRole('button', { name: '关闭播放工具' }).click()
+  await clickPlayerControl(page, '下一集')
+  await expect(page).toHaveURL(/#\/play\/db-2001\/3$/)
+  await playing(page)
+  await expect.poll(activeSubtitle).toBeUndefined()
+  await expectSelectedLanguage('英文', '关闭字幕')
+  await expect(tools.getByText('外挂字幕', { exact: true })).toHaveCount(0)
+})
+
 test('an advancing HLS playhead with a short buffer keeps its original source', async () => {
   const { page, network } = desktop
   // Each segment supplies two seconds of moving AV. Keep the forward buffer small.
@@ -1096,6 +1184,47 @@ test('real HLS decoding completes episode source seek exit and resume transition
   await expect.poll(() => page.evaluate(async () => (await window.panda.data.sources('db-2001', 2)).manual)).toBeFalsy()
   await playing(page, 59)
   writeFileSync(join(dir, 'playback-cycle.json'), JSON.stringify({ history, quality: await page.locator('.player__video').evaluate(v => ({ frames: (v as HTMLVideoElement).getVideoPlaybackQuality().totalVideoFrames, dropped: (v as HTMLVideoElement).getVideoPlaybackQuality().droppedVideoFrames })) }, null, 2))
+})
+
+test('desktop collection IPC reads a cached catalogue and checks for updates before playing the first unwatched episode', async function () {
+  const { page, network } = desktop
+  network.state.episodeNumbers = [1, 3]
+  const initial = await page.evaluate(() => window.panda.data.availability('db-2001', undefined, undefined, false, 'collection'))
+  expect(initial).toEqual({ episodes: 3, episodeNumbers: [1, 3] })
+  await page.evaluate(async function () {
+    const watched = { id: 'db-2001', episode: 1, position: 120, duration: 120, at: Date.now() }
+    await window.panda.user.dispatch({ type: 'history:record', entry: watched, watched })
+    location.hash = '#/detail/db-2001'
+  })
+  await expect(page.locator('a.ep')).toHaveText(['1', '3'])
+  await page.getByRole('button', { name: '收藏', exact: true }).click()
+  await expect(page.getByRole('button', { name: '已收藏', exact: true })).toBeVisible()
+  await page.evaluate(() => { location.hash = '#/me/favorites' })
+  const card = page.locator('.collection-card')
+  const play = card.locator('.collection-play')
+  await expect(play).toHaveText('播放第3集')
+
+  // 主动检查必须重读成功缓存。慢线路补集前，普通播放仍能读取快线路的目录。
+  const start = network.calls.length
+  const release = network.holdCatalogue('c')
+  try {
+    await card.locator('summary').click()
+    await card.getByRole('button', { name: '检查更新' }).click()
+    await expect.poll(function () {
+      return network.calls.slice(start).some(call => call.host === 'c.catalog.qa.example.org' && call.q === '回归剧集')
+    }).toBe(true)
+    const partial = await page.evaluate(() => window.panda.data.availability('db-2001', 1))
+    expect(partial).toEqual(initial)
+    await expect(play).toBeDisabled()
+    network.state.episodeNumbers = [1, 2, 3]
+  } finally { release() }
+
+  await expect(card.locator('.collection-counts')).toContainText('新增 1 集')
+  await expect(card.locator('.collection-counts')).toContainText('未看 2 集')
+  await expect(play).toHaveText('播放第2集')
+  await play.click()
+  await expect(page).toHaveURL(/#\/play\/db-2001\/2$/)
+  await playing(page)
 })
 
 test('new detail tags prune cached channel and home cards without hiding search or playback', async () => {

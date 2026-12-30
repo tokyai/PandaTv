@@ -1,6 +1,8 @@
 import type { CatalogueIdentity, HistoryEntry, MediaItem, Playback, Quality } from '../contract/types'
 import { historyRecord } from '../contract/rules'
 
+export type BufferedRange = { start: number; end: number }
+
 export function catalogueHint(item: MediaItem): CatalogueIdentity | undefined {
   if (!item.year || (!item.catalogueFallback && !item.id.startsWith('vod-'))) return
   return { title: item.title, year: item.year, ...(item.catalogueFallback && { catalogueFallback: true }),
@@ -14,9 +16,36 @@ export function playbackHistory(id: string, episode: number, position: number, d
 export function resolutionQuality(width: number, height: number): Quality | undefined {
   return width >= 3800 || height >= 2100 ? '4K' : width >= 1900 || height >= 1000 ? '1080P' : width >= 1200 || height >= 700 ? '720P' : width >= 600 || height >= 400 ? '480P' : undefined
 }
-export function bufferedRanges(buffered: TimeRanges, duration: number): { start: number; end: number }[] {
+export function bufferedRanges(buffered: TimeRanges, duration: number): BufferedRange[] {
   if (!Number.isFinite(duration) || duration <= 0) return []
-  return Array.from({ length: buffered.length }, (_, i) => ({ start: Math.max(0, buffered.start(i)), end: Math.min(duration, buffered.end(i)) })).filter(range => range.end > range.start)
+  const ranges: BufferedRange[] = []
+  for (let i = 0; i < buffered.length; i++) {
+    const start = buffered.start(i)
+    const end = buffered.end(i)
+    if (!Number.isFinite(start) || !Number.isFinite(end)) continue
+    const range = { start: Math.max(0, start), end: Math.min(duration, end) }
+    if (range.end > range.start) ranges.push(range)
+  }
+  // TimeRanges is ordered by start time. Preserve that order so disjoint HLS
+  // segments remain visible without an extra sort on every progress event.
+  return ranges
+}
+
+/** Returns only the downloaded timeline after the actual playhead, keeping gaps visible. */
+export function unplayedBufferedRanges(ranges: readonly BufferedRange[], position: number, duration: number): BufferedRange[] {
+  if (!Number.isFinite(duration) || duration <= 0) return []
+  const playhead = Number.isFinite(position) ? Math.min(duration, Math.max(0, position)) : 0
+  return ranges.map(range => ({ start: Math.max(playhead, range.start), end: Math.min(duration, range.end) }))
+    .filter(range => range.end > range.start)
+}
+
+/** The furthest downloaded point is used for a single narrow-screen end marker. */
+export function latestBufferedEnd(ranges: readonly BufferedRange[]): number | undefined {
+  for (let i = ranges.length - 1; i >= 0; i--) {
+    const range = ranges[i]
+    if (Number.isFinite(range.end) && range.end > range.start) return range.end
+  }
+  return undefined
 }
 /** Only the range containing the playhead can supply the next frame. */
 export function playbackBuffer(buffered: TimeRanges, position: number, duration: number) {

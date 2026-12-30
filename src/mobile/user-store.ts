@@ -1,19 +1,31 @@
 import type { UserState } from '../contract/types'
 import { extra } from '../copy.extra'
-import type { PandaBridge } from '../shared/api'
+import type { PandaBridge, StateAction } from '../shared/api'
+import { PlaybackLines } from '../shared/playback-lines'
 import { initialUserState, parseUserState, reduceUser } from '../shared/user-state'
 import { storageRead, storageWrite } from './native-bridge'
 
 const primaryKey = 'user-state'
 const backupKey = 'user-state-backup'
 
-export function mobileUserStore(): PandaBridge['user'] {
+export function mobileUserStore(): PandaBridge['user'] & { playbackLines: PlaybackLines } {
   let saved: string | null
   let state: UserState | undefined
   let corrupt: string | undefined
   let archiveId = 0
   let queue: Promise<unknown> = Promise.resolve()
   const listeners = new Set<(state: UserState) => void>()
+  const playbackLines = new PlaybackLines(queueLines)
+
+  function queueLines(id: string) {
+    return run(async () => {
+      const current = await load()
+      if (!playbackLines.resume(id)) return
+      const encoded = playbackLines.encode(current)
+      await storageWrite(primaryKey, encoded)
+      saved = encoded
+    })
+  }
 
   function run<T>(action: () => Promise<T>): Promise<T> {
     const result = queue.then(action)
@@ -26,7 +38,11 @@ export function mobileUserStore(): PandaBridge['user'] {
     try { saved = await storageRead(primaryKey) }
     catch { throw new Error(extra.stateCorrupt) }
     corrupt = undefined
-    try { return state = saved === null ? initialUserState() : parseUserState(saved) }
+    try {
+      state = saved === null ? initialUserState() : parseUserState(saved)
+      playbackLines.load(state, saved)
+      return state
+    }
     catch {
       corrupt = saved ?? undefined
       throw new Error(extra.stateCorrupt)
@@ -40,8 +56,8 @@ export function mobileUserStore(): PandaBridge['user'] {
     } catch { return undefined }
   }
 
-  async function persist(next: UserState, beforeWrite: (encoded: string) => Promise<void>): Promise<UserState> {
-    const encoded = JSON.stringify(next)
+  async function persist(next: UserState, beforeWrite: (encoded: string) => Promise<void>, action?: StateAction): Promise<UserState> {
+    const encoded = playbackLines.encode(next)
     try {
       await beforeWrite(encoded)
       await storageWrite(primaryKey, encoded)
@@ -49,6 +65,8 @@ export function mobileUserStore(): PandaBridge['user'] {
     saved = encoded
     corrupt = undefined
     state = next
+    if (action) playbackLines.update(next, action)
+    else playbackLines.load(next, encoded)
     for (const listener of listeners) {
       try { listener(parseUserState(encoded)) }
       catch (error) { console.error('User state subscriber failed', error) }
@@ -57,6 +75,7 @@ export function mobileUserStore(): PandaBridge['user'] {
   }
 
   return {
+    playbackLines,
     get: () => run(async () => {
       await load()
       return saved === null ? initialUserState() : parseUserState(saved)
@@ -66,7 +85,7 @@ export function mobileUserStore(): PandaBridge['user'] {
       if (state === next) return parseUserState(JSON.stringify(next))
       // 先覆盖恢复备份，再提交主文件，任一步失败都不会报告清除成功。
       const previous = action.type === 'history:purge' ? null : saved
-      return persist(next, encoded => storageWrite(backupKey, previous ?? encoded))
+      return persist(next, encoded => storageWrite(backupKey, previous ?? encoded), action)
     }),
     subscribe: listener => {
       listeners.add(listener)

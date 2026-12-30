@@ -1,13 +1,154 @@
+@layer motion {
+  /* 库页入场动画的位移会让全屏播放器跟随长列表滚动。 */
+  .page[data-offline-fullscreen] { animation: none; }
+}
+
 @layer pages {
-  .offline-library p { font-size: 13px; line-height: 1.6; opacity: .75; }
-  .offline-library video { width: 100%; max-height: 55vh; background: black; margin-block: 10px; }
-  .offline-library .setrow { flex-wrap: wrap; height: auto; gap: 8px; padding-block: 12px; }
+  .offline-link:hover, .offline-link:focus-visible { color: var(--c-accent); }
+  .offline-library { max-width: 900px; margin-inline: var(--gutter); font-variant-numeric: tabular-nums; }
+  .offline-library__usage {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-2) var(--sp-4);
+    justify-content: space-between;
+    padding-bottom: var(--sp-3);
+    border-bottom: 1px solid var(--c-line);
+    font-size: var(--fs-14);
+  }
+  .offline-library p { font-size: var(--fs-13); line-height: var(--lh-normal); color: var(--c-text-2); }
+  .offline-library .empty p { max-width: 28em; }
+  .offline-library .empty__text { font-size: var(--fs-16); color: var(--c-text); }
+  .offline-library__limit { margin-top: var(--sp-3); }
+  .offline-library__settings, .offline-library__settings label {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-2);
+    font-size: var(--fs-14);
+  }
+  .offline-library__settings { padding-block: var(--sp-3); gap: var(--sp-4); }
+  .offline-library__settings select {
+    appearance: auto;
+    min-height: 36px;
+    padding-inline: var(--sp-2);
+    border: 1px solid var(--c-line);
+    border-radius: var(--r-md);
+    color: inherit;
+    background: var(--c-bg);
+  }
+  .offline-library__settings input { appearance: auto; width: 18px; height: 18px; accent-color: var(--c-accent); }
+  .offline-picker { display: flex; flex: 1 0 100%; flex-wrap: wrap; gap: 8px; }
+  .offline-picker__episodes {
+    display: grid;
+    width: 100%;
+    grid-template-columns: repeat(auto-fill, minmax(44px, 1fr));
+    gap: 6px;
+    max-height: 32vh;
+    overflow-y: auto;
+  }
+  .play-options .offline-picker__episodes button { padding-inline: 2px; }
+  .app[data-mobile] :is(.offline-picker button, .offline-library__settings label) { min-height: 44px; }
+  body:has(.offline-picker) .dialog__desc { max-height: 40vh; overflow-y: auto; overflow-wrap: anywhere; }
+  .offline-player:not([data-fullscreen]) {
+    position: relative;
+    flex: 0 0 100%;
+    width: 100%;
+    min-height: 168px;
+    max-height: 55vh;
+    aspect-ratio: 16 / 9;
+    overflow: hidden;
+    border-radius: var(--r-md);
+  }
+  .offline-player[data-fullscreen] { position: fixed; inset: 0; z-index: var(--z-panel); }
+  .page[data-offline-fullscreen] { z-index: var(--z-panel); }
+  .offline-library .setrow { flex-wrap: wrap; gap: var(--sp-3); padding-block: var(--sp-4); }
+  .offline-library .setrow .setrow__info { flex: 1 1 12rem; min-width: 0; }
   .offline-library .setrow__label { white-space: normal; overflow-wrap: anywhere; }
+  .offline-library .setrow__side { flex-wrap: wrap; max-width: 100%; gap: var(--sp-2); }
+  .app[data-mobile] .offline-library .btn { min-height: 44px; }
+  /* 确认框挂在 body 下，超长文件名不能把删除按钮挤出窗口。 */
+  body:has(.offline-library) .dialog__desc { max-height: 40vh; overflow-y: auto; overflow-wrap: anywhere; }
   .library-folders { margin: 0 0 18px; }
+  .collection-filters {
+    margin-inline: var(--gutter);
+    margin-bottom: var(--sp-5);
+  }
+  .collection-filters button, .collection-edit .play-options button {
+    background: var(--c-fill);
+    color: var(--c-text-2);
+    overflow-wrap: anywhere;
+  }
+  .collection-filters button[aria-pressed=true], .collection-edit .play-options button[aria-pressed=true] {
+    background: var(--c-fill-2);
+    color: var(--c-text);
+  }
+  .collection-filters .collection-filter {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-1);
+    margin-right: var(--sp-2);
+    border-color: var(--c-line-2);
+    background: transparent;
+  }
+  .collection-filters .collection-filter[aria-pressed=true] {
+    border-color: var(--c-accent);
+    background: var(--c-accent-soft);
+    color: var(--c-accent);
+  }
+  .collection-empty {
+    margin: var(--sp-8) var(--gutter);
+    color: var(--c-text-2);
+    font-size: var(--fs-14);
+    text-align: center;
+  }
+  .collection-card { min-width: 0; }
+  .collection-counts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-1) var(--sp-3);
+    margin-bottom: var(--sp-2);
+    color: var(--c-text-2);
+    font-variant-numeric: tabular-nums;
+  }
+  .collection-counts > * { white-space: nowrap; }
+  .collection-counts strong { color: var(--c-accent); font-weight: var(--fw-semibold); }
+  .collection-play {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--sp-1);
+    min-height: var(--control-md);
+    width: 100%;
+    border-radius: var(--r-sm);
+    background: var(--c-fill);
+    color: var(--c-text);
+    font-size: var(--fs-13);
+    font-weight: var(--fw-medium);
+  }
+  .collection-play:hover { background: var(--c-fill-2); }
+  .collection-play:disabled { color: var(--c-text-3); }
   .pairing, .collection-edit { margin: 8px 0 14px; font-size: 13px; }
   .pairing p, .collection-edit p { margin: 8px 0; color: var(--c-accent); overflow-wrap: anywhere; }
   .pairing code { user-select: all; letter-spacing: 1px; color: var(--c-accent); }
-  .collection-edit summary { cursor: pointer; color: var(--c-accent); margin-bottom: 6px; }
+  .collection-actions { position: relative; }
+  .collection-edit summary {
+    min-height: var(--control-md);
+    padding-block: var(--sp-2);
+    cursor: pointer;
+    color: var(--c-text-2);
+    overflow-wrap: anywhere;
+  }
+  .collection-ack {
+    position: absolute;
+    top: 0;
+    right: 0;
+    min-height: var(--control-md);
+    color: var(--c-accent);
+    font-size: inherit;
+  }
+  .collection-ack + details summary { margin-right: 4.5em; }
+  .collection-edit summary:hover { color: var(--c-text); }
+  .collection-edit :is(summary, button, input):focus-visible { outline: 2px solid var(--c-accent); outline-offset: 2px; }
   .collection-edit .play-options input { width: 100%; }
   .watch-session { display: contents; }
   .play-scrim {

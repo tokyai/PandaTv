@@ -14,6 +14,8 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.brotli.dec.BrotliInputStream
 import android.annotation.SuppressLint
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
@@ -278,6 +280,10 @@ class LocalProxyServer(
                         return
                     }
                     handleSegmentProxy(req, output)
+                }
+                req.path == "/__panda/offline-status" && req.method == "GET" -> {
+                    if (!isAuthorizedHeader(req)) return writeResponse(output, 401, emptyMap(), ByteArray(0))
+                    writeJson(output, 200, offlineStatus(req.query["sizes"] == "1"))
                 }
                 req.path.startsWith("/__panda/offline/") -> handleOffline(req, output)
                 req.path.startsWith("/__panda/storage/") -> {
@@ -776,6 +782,29 @@ class LocalProxyServer(
             request = nextBuilder.build()
         }
         throw IOException("Too many upstream redirects")
+    }
+
+    // 只检查当前默认网络。无网络、蜂窝混合传输或系统未确认的网络都不允许仅 Wi-Fi 下载。
+    private fun offlineStatus(includeSizes: Boolean): JsonObject {
+        val result = JsonObject()
+        result.addProperty("freeBytes", storageRoot.usableSpace)
+        // 仅首次恢复中断任务时核对分块大小，切网检查不扫描目录。
+        if (includeSizes) {
+            val sizes = JsonObject()
+            for (file in File(storageRoot, "offline").listFiles().orEmpty()) {
+                if (OFFLINE_NAME.matches(file.name)) sizes.addProperty(file.nameWithoutExtension, file.length())
+            }
+            result.add("sizes", sizes)
+        }
+        result.addProperty("wifi", false)
+        val manager = context?.getSystemService(ConnectivityManager::class.java) ?: return result
+        val network = manager.activeNetwork ?: return result
+        val capabilities = manager.getNetworkCapabilities(network) ?: return result
+        val wifi = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+            !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        result.addProperty("wifi", wifi)
+        return result
     }
 
     // 播放器不能自定义请求头，读文件使用会话路径，写入和删除还要验证请求头。

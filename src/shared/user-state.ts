@@ -8,7 +8,7 @@ import {
   QUALITIES,
   SPEEDS,
 } from '../contract/constants'
-import type { ChapterPreset, CollectionInfo, CatalogueIdentity, HistoryEntry, Settings, UserState } from '../contract/types'
+import type { ChapterPreset, CollectionEpisodes, CollectionInfo, CatalogueIdentity, HistoryEntry, Settings, UserState } from '../contract/types'
 import type { StateAction } from './api'
 import { catalogueIdentity } from './playback-rules'
 
@@ -163,10 +163,34 @@ function validPreset(key: string, value: ChapterPreset) {
     value && finite(value.intro, 0, 3600) && finite(value.outro, 0, 3600)
 }
 
+/** 只接收播放接口支持的集号和稳定期号，防止损坏的目录影响整页收藏。 */
+export function validCollectionEpisodes(value: CollectionEpisodes) {
+  if (!value || !Number.isInteger(value.episodes) || !finite(value.episodes, 1, 10000)) return false
+  if (Object.keys(value).some(key => !['episodes', 'episodeNumbers', 'episodeKeys'].includes(key))) return false
+  const { episodes, episodeNumbers, episodeKeys } = value
+  if (episodeNumbers !== undefined) {
+    if (!Array.isArray(episodeNumbers) || episodeNumbers.length > episodes) return false
+    let previous = 0
+    for (const number of episodeNumbers) {
+      if (!Number.isInteger(number) || number <= previous || number > episodes) return false
+      previous = number
+    }
+  }
+  if (episodeKeys !== undefined) {
+    if (!Array.isArray(episodeKeys) || episodeKeys.length !== episodes) return false
+    for (const key of episodeKeys) {
+      if (typeof key !== 'string' || !/^[a-f0-9]{64}$/.test(key)) return false
+    }
+  }
+  return true
+}
+
 function validCollection(value: CollectionInfo) {
   return value && typeof value === 'object' &&
     (value.folder === undefined || (typeof value.folder === 'string' && value.folder.length <= 32)) &&
     (value.count === undefined || (Number.isInteger(value.count) && finite(value.count, 0, 100000))) &&
+    (value.baseline === undefined || validCollectionEpisodes(value.baseline)) &&
+    (value.latest === undefined || validCollectionEpisodes(value.latest)) &&
     (value.weekday === undefined || (Number.isInteger(value.weekday) && finite(value.weekday, 0, 6)))
 }
 
@@ -197,7 +221,13 @@ function localDetails(saved: UserState): Partial<UserState> {
     details.collections = {}
     const favorites = new Set(saved.favorites)
     for (const [id, value] of Object.entries(saved.collections)) {
-      if (favorites.has(id) && validCollection(value)) details.collections[id] = value
+      if (!favorites.has(id) || !value) continue
+      const { baseline, latest, ...rest } = value
+      const info: CollectionInfo = rest
+      if (!validCollection(info)) continue
+      if (baseline && validCollectionEpisodes(baseline)) info.baseline = baseline
+      if (latest && validCollectionEpisodes(latest)) info.latest = latest
+      details.collections[id] = info
     }
   }
   return details
@@ -269,6 +299,11 @@ export function reduceUser(state: UserState, action: StateAction): UserState {
       if (favorites.length > 10000) delete favoriteListings[favorites.pop()!]
       const listing = catalogueIdentity(action.id, action.catalogue) ?? savedListing(state, action.id)
       if (listing) favoriteListings[action.id] = listing
+      if (action.baseline !== undefined) {
+        if (!validCollectionEpisodes(action.baseline)) throw new Error('INVALID_INPUT')
+        const info = { count: action.baseline.episodes, baseline: action.baseline }
+        return { ...state, favorites, favoriteListings, collections: { ...state.collections, [action.id]: info } }
+      }
       if (action.count && validCollection({ count: action.count })) {
         return { ...state, favorites, favoriteListings, collections: { ...state.collections, [action.id]: { count: action.count } } }
       }

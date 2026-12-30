@@ -44,6 +44,7 @@ export async function qualityNetwork() {
   const calls: NetworkCall[] = []
   const state = {
     metadataOffline: false, metadataDelayMs: 0, searchUnavailable: false, sources: { a: 'json', b: 'normal', c: 'normal' } as Record<Source, Behaviour>,
+    languageTracks: false,
     holdPlayback: false, shortPlaylist: '', segmentDelayMs: 0, extendedCatalogue: '', emptyCatalogue: false, chapters: false,
     episodeNumbers: undefined as number[] | undefined, totalEpisodes: 3, undecodableSources: 0, damagedSegments: [] as string[],
     drpyHost: 'https://a.catalog.qa.example.org', failNextPlayback: false, taggedTvDetail: false,
@@ -229,9 +230,39 @@ export async function qualityNetwork() {
       if (behaviour === 'json') { json(res, { error: 'Successful HTTP response without media' }); return }
       if (behaviour === 'empty') { res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': 0 }); res.end(); return }
       const quality = source === 'c' ? '1080' : source === 'b' ? '720' : '480'
+      if (state.languageTracks && /^\/sub-(en|zh)\.m3u8$/.test(url.pathname)) {
+        res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' })
+        res.end('#EXTM3U\n#EXT-X-TARGETDURATION:120\n#EXTINF:120,\n' + url.pathname.replace('.m3u8', '.vtt') + '\n#EXT-X-ENDLIST\n')
+        return
+      }
+      if (state.languageTracks && /^\/sub-(en|zh)\.vtt$/.test(url.pathname)) {
+        res.writeHead(200, { 'content-type': 'text/vtt' })
+        res.end('WEBVTT\n\n00:00:00.000 --> 00:01:50.000\n' + url.pathname.slice(5, 7) + '\n\n')
+        return
+      }
       if (/episode-\d+\.m3u8$/.test(url.pathname)) {
-        const body = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=854x480\n480/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1600000,RESOLUTION=1280x720\n720/index.m3u8\n' + (source === 'c' ? '#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080\n1080/index.m3u8\n' : '')
+        let body = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=854x480\n480/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1600000,RESOLUTION=1280x720\n720/index.m3u8\n' + (source === 'c' ? '#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080\n1080/index.m3u8\n' : '')
+        if (state.languageTracks) {
+          const reversed = url.pathname.includes('episode-2') !== (source === 'b')
+          const languages = reversed ? ['en', 'zh'] : ['zh', 'en']
+          const tracks = []
+          for (const language of languages) {
+            const name = language === 'zh' ? '中文' : '英文'
+            const attributes = `NAME="${name}",LANGUAGE="${language}",AUTOSELECT=YES,DEFAULT=${language === 'zh' ? 'YES' : 'NO'}`
+            const alternate = language === 'en' ? ',URI="audio-en.m3u8"' : ''
+            tracks.push(`#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",${attributes}${alternate}`)
+            tracks.push(`#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="text",${attributes},URI="sub-${language}.m3u8"`)
+          }
+          body = body.replace('#EXTM3U', '#EXTM3U\n' + tracks.join('\n'))
+          body = body.replaceAll('#EXT-X-STREAM-INF:', '#EXT-X-STREAM-INF:AUDIO="audio",SUBTITLES="text",')
+        }
         res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' }); res.end(body); return
+      }
+      if (state.languageTracks && url.pathname === '/audio-en.m3u8') {
+        const playlist = readFileSync(join(media, '480/index.m3u8'), 'utf8')
+        res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' })
+        res.end(playlist.replaceAll('segment-', '480/segment-'))
+        return
       }
       const relative = url.pathname.endsWith('.mp4') ? `${quality}/playback.mp4` : url.pathname.replace(/^\//, '')
       // These sources pass the 16 KiB file-head probe, but the decoder receives nothing it

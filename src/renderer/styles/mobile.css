@@ -237,6 +237,11 @@
     gap: var(--sp-5) var(--gap);
   }
 
+  /* 播放入口与更新、未看两种计数需要比普通海报更宽的列。 */
+  .app[data-mobile][data-form-factor='phone'] .collection-grid {
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 136px), 1fr));
+  }
+
   .app[data-mobile][data-form-factor='phone'] .section__head {
     margin-bottom: 10px;
   }
@@ -1707,6 +1712,26 @@
 }
 
 @layer pages {
+  .app[data-mobile] :is(.collection-filters button, .collection-edit button, .collection-edit input, .collection-edit summary) {
+    min-height: var(--control-md);
+  }
+  .app[data-mobile] .collection-edit summary { padding-block: var(--sp-3); }
+  .app[data-mobile] .collection-edit { margin-bottom: 0; }
+  .app[data-mobile] .collection-filters {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding-block: var(--sp-1);
+  }
+  .app[data-mobile] .collection-filters button {
+    flex: none;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    padding-inline: var(--sp-2);
+  }
+  .app[data-mobile] .collection-filters button:focus-visible { outline-offset: -2px; }
+
   :root[data-mobile][data-form-factor='tablet'] :is(.route-settings__viewport, .cloud-drives__credential-viewport) {
     grid-template-rows: minmax(0, 1fr);
     padding: max(16px, var(--sat)) max(16px, var(--sar)) max(16px, var(--sab), var(--android-ime, 0px) + 12px) max(16px, var(--sal));
@@ -3011,8 +3036,12 @@
       margin-inline: calc(var(--play-width) + 68px) 68px;
     }
 
+    .app[data-mobile][data-platform='android'][data-form-factor='phone'] .mobile-watch[data-fullscreen][data-fullscreen-view] .player[data-embedded]:not([data-mini]) .seek {
+      --seek-track-top: 20px;
+    }
+
     .app[data-mobile][data-platform='android'][data-form-factor='phone'] .mobile-watch[data-fullscreen][data-fullscreen-view] .player[data-embedded]:not([data-mini]) .seek__track {
-      top: 20px;
+      top: var(--seek-track-top);
     }
 
     .app[data-mobile][data-platform='android'][data-form-factor='phone'] .mobile-watch[data-fullscreen][data-fullscreen-view] .player[data-embedded]:not([data-mini]) .seek__thumb {
@@ -3569,6 +3598,13 @@
     color: var(--c-text-2);
   }
 
+  .app[data-mobile] .player__gesture .seek__image {
+    position: absolute;
+    bottom: 48px;
+    left: calc(50% - 64px);
+    width: 128px;
+  }
+
   .app[data-mobile] .player__gesture[data-speed] {
     top: calc(60px + var(--sat));
     bottom: auto;
@@ -3860,8 +3896,22 @@
   }
 
   .app[data-mobile] .seek__track {
-    top: 14px;
+    top: var(--seek-track-top);
     height: 4px;
+  }
+
+  .app[data-mobile] .seek {
+    --seek-track-top: 14px;
+  }
+
+  .app[data-mobile] .seek__tip {
+    --preview-half: 72px;
+    bottom: calc(100% + 4px);
+  }
+
+  .app[data-mobile] .player[data-mini] .seek__tip {
+    --preview-half: 64px;
+    bottom: 100%;
   }
 
   /* The translated box spans the timeline. Its right edge carries the thumb. */
@@ -4185,8 +4235,12 @@
   }
 
   .app[data-mobile] .player[data-mini] .seek__track {
-    top: 13.5px;
+    top: var(--seek-track-top);
     height: 3px;
+  }
+
+  .app[data-mobile] .player[data-mini] .seek {
+    --seek-track-top: 13.5px;
   }
 
   .app[data-mobile] .player[data-mini] .seek__thumb {
@@ -4456,8 +4510,12 @@
   }
 
   .app[data-mobile][data-form-factor='phone'] .player[data-embedded]:not([data-mini]) .seek__track {
-    top: 12px;
+    top: var(--seek-track-top);
     height: 4px;
+  }
+
+  .app[data-mobile][data-form-factor='phone'] .player[data-embedded]:not([data-mini]) .seek {
+    --seek-track-top: 12px;
   }
 
   .app[data-mobile][data-form-factor='phone'] .player[data-embedded]:not([data-mini]) .seek__thumb {
@@ -4514,8 +4572,12 @@
       margin-inline: calc(var(--play-width) + 68px) 68px;
     }
 
+    .app[data-mobile][data-form-factor='phone'] .player[data-embedded]:not([data-mini]) .seek {
+      --seek-track-top: 20px;
+    }
+
     .app[data-mobile][data-form-factor='phone'] .player[data-embedded]:not([data-mini]) .seek__track {
-      top: 20px;
+      top: var(--seek-track-top);
     }
 
     .app[data-mobile][data-form-factor='phone'] .player[data-embedded]:not([data-mini]) .seek__thumb {
