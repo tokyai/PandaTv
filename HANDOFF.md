@@ -1,73 +1,132 @@
-# PandaTV 播放与多端体验交接（2026/12/29）
+# PandaTV GitHub Actions 测试安装包交接（2026/12/30，群消息 46）
 
 ## 1. 当前总目标与验收标准
 
-最新反馈为 Android 手机全屏系统栏遮住画面和顶部按钮。验收时视频铺满窗口，系统栏背景透明，顶部功能键和面板关闭键避开系统栏。保留四种显隐设置和上版测试签名。
-
-用户已确认推进全部四阶段。真实播放器需修复续播、重播、静音、双击和预加载问题，提供播放工具、小窗、追剧管理及跨设备接力，保留旧版开放同步，支持仅配对模式，每次确认有权保存后才可缓存直接播放的 MP4。按平台验证实际客户端并分别说明未覆盖的原生行为。当前分支 dev，未提交、未推送，保留工作区。
+用户原话「我想使用github action打出使用测试key的生产apk包arm32,arm64,以及未签名的ipa和windows」。用 GitHub Actions 构建最新授权功能的手机/平板 Release APK（armeabi-v7a、arm64-v8a，两者同一测试签名，绝不使用正式签名密钥）、未签名 iPhone/iPad IPA 和 Windows x64 NSIS 安装包。预期为该次 Actions 的可下载 Artifacts，不发布 GitHub Release，不扩展独立 TV。需报告实际运行与制品、签名及兼容范围，不可只改配置就称已出包。
 
 ## 2. 已完成改动清单
 
-本轮改了以下全屏显示逻辑和回归，未改版本、依赖或签名配置。新包为 android/app/build/outputs/apk/release/Panda-Mobile-1.2.19-fullscreen-test.apk，同目录保留上次的 Panda-Mobile-1.2.19-release-test.apk。
+本次打包任务仅做只读预检，尚未改工作流、Gradle、代码或远端；仅本文件在旧历史交接前新增当前进度。工作区 D:/Work/workSpace/app/PandaTv，dev，交接前 50 项未提交，含之前已验收的两轮代码、测试和 HANDOFF.md，全部保留。群记忆 33/34 是开发结论，旧交接待办已执行完毕，不重复派工。
 
-- android/app/src/main/java/app/panda/mobile/MainActivity.kt 的 updateFullscreenMode 进出全屏时调用 updateSystemBarBackgrounds，切换及还原两栏颜色和系统对比度设置。窗口回调同时提供实际安全区和状态栏展开高度。
-- src/renderer/Player.tsx 的 PlayerMedia 标明当前全屏系统栏模式。src/renderer/styles/mobile.css 仅在手机内嵌播放时清零重复的顶部间距。原生横屏跟随控制栏时提前预留展开高度，防止点击时按钮下跳。提示条和弹幕面板也避开系统栏。
-- e2e/mobile-fixture.ts 将显示设置和全屏请求交给 QA 壳。e2e/android.device.spec.ts 的 checkStatusBarClearance 检查实际按钮和视频边界。e2e/mobile.spec.ts 区分显示与转屏请求，模拟延迟到达的系统栏高度并检查按钮、面板和竖屏还原。
-
-第四轮仅修改 e2e/mobile.spec.ts 和本交接文档。prepareSeries 复用本地视频与两集目录，pairedSeries 转交原生同步消息。两条 manual handoff 回归校验发送前暂停和落盘、接收端历史续播，以及本机写入失败时不发起同步。没有变更产品代码。
-
-以下为前三轮累计变更。标明“新增”的文件当前未跟踪，其余为修改。上一轮待做的本地代理、缓存 UI、回归、配对与备份处理均已推进，不要重复实现。
-
-- 第三轮修改 src/main/index.ts 的 setMini 和 saveBounds。Windows 150% 缩放下，逐次回写 getNormalBounds 会让高度从 902 变成 903、904、905。进入迷你模式时复用 saveBounds 已校正的正常窗口边界，避免累积放大。未改依赖版本、锁文件或发布配置。
-- 第三轮修改 e2e/quality.fixture.spec.ts，新增 mini player restores native bounds 测试，使用真实 Electron 检查恢复按钮和直接返回详情两条路径、置顶、最小尺寸、坐标及同一视频元素。watched numbers and titled episodes 的夹具改为用 availability 获取真实分集键，写入第 1 集看完和第 2 集未看完两条记录，验证两类标记。旧测试假设看过第 2 集就代表看完第 1 集，与分集记录语义冲突。
-
-- src/contract/constants.ts、src/contract/rules.ts、src/contract/types.ts 修改。isFinished、historyRecord 改为到达结尾才完成，新增设置、分集、片头片尾和收藏数据。
-- src/shared/api.ts、src/shared/user-state.ts 修改。PandaBridge、StateAction、reduceUser、parseUserState、sameEpisode 负责同集身份、隐私、清除、合并、预设与分类。history:purge 同时清除观看、分集和搜索记录。普通清空可保留旧恢复快照。
-- src/main/state.ts、src/mobile/user-store.ts 修改。writePending、persist / dispatch 处理无变化写入、备份、彻底清除。确认彻底清除只影响本机主文件和当前恢复备份，保留收藏和离线媒体，其他设备历史仍可再次同步。
-- src/shared/lan-history.ts、src/mobile/lan-history.ts 修改，src/shared/paired-history.ts 新增。historyExchange、mobileHistorySync、historyPairing、sealPairedHistory、openPairedHistory。旧模式兼容，配对和无痕均有独立检查，异步发送前复核授权。配对模式是共享配对码，显示编号并可撤销，没有逐设备名单或单设备撤销。
-- src/shared/offline.ts 新增。offlineCache 只接受当前代理媒体，校验容器头，512 KiB 分块，取消清理、异常中断可删除，索引不含上游地址。当前默认每文件 2 GiB、总计 8 GiB、100 条、一次一个任务，均为实现选择。
-- src/main/index.ts、src/main/playback/proxy.ts、src/preload/index.ts、src/mobile/bridge.ts、src/mobile/native-bridge.ts 修改。setMini、offline IPC、MediaProxy.serveOffline、paired history、setPresentation、enterPip，移动端走同源代理和私有目录。
-- src/renderer/App.tsx、src/renderer/Player.tsx、src/renderer/player-gestures.ts 修改，src/renderer/PlaybackSession.tsx、src/renderer/PlayerTools.tsx、src/renderer/subtitles.ts 新增。检查 PlayerMedia 的 save、advance、shouldPrepareNext、handoffPlayback 和 PlayerTools.cache。应用内悬浮保留视频元素，迷你模式已去掉重复还原请求。SRT、VTT、ASS 仅解析文本，音轨按播放引擎能力显示。
-- src/renderer/components.tsx、src/renderer/pages.tsx、src/renderer/styles/index.css 修改，src/renderer/LibraryTools.tsx、src/renderer/styles/play-tools.css 新增。分集标记、分类、已加载集数提醒、历史筛选、配对、无痕、彻底清除和 OfflineLibrary。缓存入口在播放工具，管理和本地播放在设置。断网播放直接使用本地视频控件。
-- android/app/src/main/AndroidManifest.xml、android/app/src/main/java/app/panda/mobile/MainActivity.kt、android/app/src/main/java/app/panda/mobile/LocalProxyServer.kt 修改。系统画中画、状态栏、常亮、亮度、文件选择器、handleOffline / serveOffline，未知长度媒体改为流式响应。android/app/src/test/java/app/panda/mobile/LocalProxyServerTest.kt 已加真实 HTTP 分块、鉴权、范围、删除测试。
-- ios/App/AppDelegate.swift、ios/App/WebShellViewController.swift、ios/App/LocalProxyServer.swift、ios/Tests/PandaShellTests.swift 修改。延迟激活音频、系统栏、handleOffline / changeOffline / serveOffline 及 XCTest，排除视频目录进入备份。Windows 未编译 Swift。
-- tv/app/src/main/java/app/panda/tv/ 下 PandaTvApp.kt、model/Rules.kt、model/Types.kt、state/UserStore.kt、ui/PlayerScreen.kt、ui/SettingsScreen.kt 修改，net/HistoryPair.kt 新增。播放规则、常亮和工具、配对、PurgeHistory、exchangeHistory 配对帧容量预留。tv/app/src/test/java/app/panda/tv/state/LanHistoryTest.kt、tv/app/src/test/resources/golden-vectors.json 修改，加入 4000 条配对报文和备份验证。TV 原生端没有移动端全部播放工具和离线 UI。
-- tests/renderer-startup.test.ts、e2e/mobile.spec.ts 修改，tests/playback-features.test.ts 新增。新增跨模块回归和基于生产包的移动交互测试。package.json、package-lock.json 可能在 status 中列为 M，但 git diff --numstat 对二者为空，仅有换行提示，勿还原用户文件。
+上一轮关键文件 src/renderer/Player.tsx、PlayerTools.tsx、PlaybackSession.tsx、player-media.ts、playback-tracks.ts、playback-preferences.ts 实现弱网提示和同作品语言记忆。src/renderer/LibraryTools.tsx、pages.tsx、library.ts、components.tsx、src/shared/user-state.ts 等负责收藏更新。src/main/index.ts 的 panda:invoke 仅为 data.availability 放行 5 参数，src/main/ipc.ts、src/preload/index.ts、src/main/playback/service.ts、src/mobile/bridge.ts、src/mobile/playback.ts 已接入收藏完整目录。Android/Swift 代理、ios/App/PrivacyInfo.xcprivacy 和未跟踪的源码及测试不可漏。详见 git status，禁止把临时文件、签名文件、凭证、机器路径或此交接记录混入公开构建提交。
 
 ## 3. 已运行验证与真实结果
 
-- 本轮旧 QA 在 640×360 dp 横屏中，状态栏高 24 dp，顶部按钮从 2～3 dp 开始。新 QA 为 26～27 dp，视频仍是 640×360 dp。跟随控制栏原先唤起后跳动 24 dp，修复后采样的可见帧均已预留 24 dp。参见 .tmp/fullscreen-bars-comparison.png 和 .tmp/bars-verified-controls.log。
-- npm.cmd run typecheck、npm.cmd run check:rules、npm.cmd run build:mobile、git diff --check 通过。npm.cmd run test:quick -- tests/mobile-fullscreen.test.ts tests/mobile-back-navigation.test.ts tests/video-frame.test.ts tests/playback-features.test.ts tests/renderer-startup.test.ts 为 27/27。Chromium 定向回归 13/13，见 .tmp/bars-web-edges.log。旧测试最初将 presentation 误计为转屏请求，分开处理后手机和平板均通过。
-- Android 使用 JDK 21，在 android/ 下执行 ..\.tmp\gradle-9.7.1\bin\gradle.bat --offline --console=plain -PpandaQa assembleDebug testDebugUnitTest lintRelease assembleRelease 成功。JUnit 29/29，Lint 0 错误、13 警告。使用同一测试证书签名 Release，zipalign、apksigner v2/v3、node scripts/mobile-bundle.mjs verify-apk 均通过，包内校验 295 项。正式包名 app.panda.mobile，1.2.19 (19)，不可调试。新包 SHA256 5ABB74FDDE02F4A25BBA5957FB332A2812059707FC58ED696BD284FADFE20E62。
-- Android 15 隔离 AVD 使用 QA 包运行 playwright.mobile.config.ts，手机 1/1、平板 2/2。另用 .tmp/bars.config.ts 检查四种模式和模拟刘海加侧边三键导航，5/5 通过。通过 Android input tap 点击播放工具、关闭和退出全屏的按钮上部，保留同一视频。设备报告仍有性能提示，最后一次手机交互帧间隔 p95 50.1ms，平板播放 133.4ms。详见 .tmp/e2e-reports/android-{mobile,hd}-quality.json、.tmp/bars-verified-*.log 和 .tmp/bars-edges-visible.log。未在实体手机上安装新版 Release。
+git status -sb、git log -1、gh auth status、gh repo view 及 gh api 只读确认 origin 为公开仓库 tokyai/PandaTv，默认 master，当前账号有管理权限，远端 dev 与本地 HEAD 均为 765d4af，尚无本地 50 项改动。docs/ci-release.md 写的 7788dev/PandaTv 与实际 origin 不同，勿错用。检查 .github/workflows/ci.yml、build.yml 与 android/app/build.gradle.kts：现有 CI 能选 Android、iOS、整组桌面；Android 是不签名或正式签名，尚未发现测试 key 与双 ABI 选项。未运行云构建，未生成本轮安装包。
 
-- Android 手机包在 android/ 下执行 ..\.tmp\gradle-9.7.1\bin\gradle.bat --offline --console=plain assembleRelease，16s 成功，校验 294 个 Web 资源。zipalign -c -P 16 4 通过。用 .tmp/handoff-android/debug.keystore 和 Build Tools 37.0.0 的 apksigner 签名，verify 通过 v2/v3。额外比较 QA 证书时，初版英文标签未匹配，错误提示 Signing key does not match QA package。按摘要比较结果 same=True。aapt dump badging 核对 app.panda.mobile 1.2.19 (19)，minSdk 24，无 debuggable。SHA256 3AAA91FC2C01FD4F12497F80EF5B9948E79F49BBE239C7BD3CCDDD7739D25AAA。未在设备安装此次 Release。
-
-- npm run typecheck、npm run check:rules、git diff --check 成功。npm run test:quick 最终 53 个文件 603 项通过，见 .tmp/continue-quick4.log。Git 全局 ignore 路径有 Permission denied 警告，未造成测试失败。
-- npm run build、npm run build:mobile、npm run build:tvbox 全通过，见 .tmp/continue-desktop3.log、.tmp/continue-mobile3.log、.tmp/continue-tvbox3.log。Vite 有大分块提示。上一轮已导出 TV 共享向量。
-- .\node_modules\.bin\playwright.cmd test --config=.tmp/resume-pw.config.ts --project=mobile-chromium --workers=1 --grep "playback regression|double-tap works|Android fullscreen switches|history sync prompts|leaving a paused video|mobile settings defer|long mobile series|compact tablet playback|a missing history entry|Android tablet keeps the DLNA|legacy Android WebView bundle|mobile details auto-start|mobile continue-watching cards" 最终 20/20 通过，见 .tmp/continue-pw2.log。使用真实 dist-mobile 与网络边界 fixture。覆盖 96% 的同集续播、禁预载、重播连播、触摸解除静音、横竖屏手势、悬浮同元素、定时优先、逐次缓存确认与离线重载、撤销配对及清除双快照、字幕偏移和手动章节。
-- node .tmp/desktop-smoke.cjs 使用已安装 Chromium 打开 out/renderer，IPC fixture 复测播放、诊断、取消授权、迷你切换，实际请求序列 [true,false]，原视频元素保持。未执行原生 Electron 窗口测试。
-- Android、TV 最终均在相应目录执行 ..\.tmp\gradle-9.7.1\bin\gradle.bat --offline --console=plain testDebugUnitTest lintRelease assembleRelease 成功。Android 29 项、TV 386 项，JUnit XML 失败、错误、跳过均为 0。日志 .tmp/continue-android.log、.tmp/continue-tv.log。产物分别在 android/app/build/outputs/apk/release/app-release-unsigned.apk 和 tv/app/build/outputs/apk/release/app-release-unsigned.apk，均未签名。
-- 第三轮 npm.cmd run test:media -- --ffmpeg "D:\Program Files\FormatFactory\ffmpeg.exe" 成功生成全部 480/720/1080p 合成测试片。用户明确批准补齐 Electron 45.3.2，官方脚本 fetch failed，改用 npm 镜像下载后按 node_modules/electron/checksums.json 校验 SHA-256，通过后已解压并核对版本。无需重复安装。临时测量脚本在 .tmp/mini-geometry.cjs。
-- 第三轮设置 PANDA_E2E_HIDE_WINDOW=1、PANDA_E2E_SILENT_OUTPUT=1，运行 npm.cmd run test:e2e:fixture -- --workers=1 --grep "mini player restores|initial window fits|real HLS decoding|sparse episode numbers|chapter metadata crosses|a fully buffered film|a named episode keeps|a saved missing episode|repeated actual playback exits|watched numbers and titled"。初跑 8 通过、2 失败，原报错 Expected <=1 Received 2 和 waiting for locator('.ep[data-watched]').first()。两处已修正，npm.cmd run build 含 typecheck 通过，针对上述两项 --grep "mini player restores|watched numbers and titled" 复验 2/2 通过。报告提示迷你窗口交互有一次 50ms 长任务。详见 .tmp/handoff-desktop.log、.tmp/handoff-build.log、.tmp/handoff-repeat.log。git diff --check 通过。普通窗口已验证，隐藏模式不验证可视全屏与真实音响。
-- 第三轮 Android SDK Manager 已成功安装 system-images;android-35;google_apis;x86_64，已看到 3576692736 字节的 system.img，WHPX 可用。SDK Manager 有旧 XML 和重复 platform-tools.backup 的警告，退出码 0。QA 首次构建提示 Web sources changed since the last build，执行 npm.cmd run build:mobile 后在 android/ 下用 ..\.tmp\gradle-9.7.1\bin\gradle.bat --offline --console=plain -PpandaQa assembleDebug 构建成功。核对 android/app/build/outputs/apk/debug/app-debug.apk 的 applicationId 为 app.panda.mobile.qa，见 .tmp/handoff-mobile.log、.tmp/handoff-sdk.log、.tmp/handoff-qa.log。当时尚未启动 AVD，第四轮已完成。初次 adb devices 已输出 0 台在线，可能有 ADB 服务保持管道，不要关闭用户的全局 ADB。
-- 第四轮用 Android 15 x86_64、WebView 124.0.6367.219 的隔离 AVD 安装 app.panda.mobile.qa。设置 PANDA_QA_ADB、PANDA_QA_SERIAL 和 PANDA_QA_PROFILE 后执行 .\node_modules\.bin\playwright.cmd test --config=playwright.mobile.config.ts --workers=1。mobile 1080×1920 / 480 为 1/1，hd 实际横屏 2560×1440 / 360 为 2/2。全屏、锁定、解锁、原生返回、同一视频连续播放及平板五轮筛选收放均通过。手机报告有交互帧间隔 p95 33.4ms、最长 233.3ms 的性能提示，平板无提示。没有启用强制性能门禁。见 .tmp/e2e-reports/android-mobile-quality.json、android-hd-quality.json。
-- 补测使用 .tmp/handoff-pip-real.config.ts 和 .tmp/handoff-pip-real.spec.ts，仅将全屏、显示设置、画中画的 POST 交给 QA 原生壳。手机和平板各验证播放、暂停和退出三种状态，6/6 通过。窗口确实进入 Android pinned 模式，恢复后同一视频继续播放。调试器连接时，未开始播放也有 mHoldScreenWindow。核对播放/暂停/退出要先在已连接状态送达原生请求，再断开 CDP 观察常亮，三种结果依次为是、否、否。日志为 .tmp/handoff-pip-hd3.log 和 .tmp/handoff-pip-{hd,mobile}-{0,exit,1}.log，hd 的暂停记录在 hd3。测试用合成无声短片，未测真实音响。
-- npm.cmd run typecheck、npm.cmd run check:rules、git diff --check 通过。npm.cmd run test:quick -- tests/lan-history.test.ts tests/playback-features.test.ts 共 17/17 通过，含开放 TCP、配对同码与异码、撤销、无痕。运行 .\node_modules\.bin\playwright.cmd test --config=.tmp/resume-pw.config.ts --project=mobile-chromium --workers=1 --grep "playback regression|history sync prompts|leaving a paused video" 共 11/11 通过，见 .tmp/handoff-final-group.log。手动接力初跑误等到片尾，已改为先打开工具再定位，显式确认发送前仍在播放。两个页面各自运行 dist-mobile 和独立存储，发现与原生传输使用夹具，未验证跨物理设备组网。
+上一轮 .tmp/phase3-desktop/fixed-*.log：类型、规则、版本与构建通过，IPC 5/5、Electron 12/12、全量复跑 59 文件 678/678（初次两个时序失败，未放宽断言），断网续播超过 21 秒无外部请求。最后 IPC 修正后移动包已重建，.tmp/phase3-mobile/ipc-*.log 移动 Chromium 33/33，布局 3/3，node scripts/mobile-bundle.mjs verify 和 git diff --check 均通过。未做真机、WebKit 与原生 iOS 验证。
 
 ## 4. 未完成事项与下一步第一条指令
 
-全屏修复包已生成并与上版核对证书。可在用户原手机上覆盖试用 fullscreen-test 包，关注厂商系统栏、点击上缘和转屏流畅度。不要擅自卸载应用或清除数据。下面是之前仍缺条件的验证事项。
-
-1. 本机可做的交接步骤已完成。若有 macOS、Xcode 16 及项目要求的工具，在仓库根目录执行 bash ios/ci/test.sh .tmp/ios-results .tmp/ios-derived simulator，检查编译和 XCTest，再用真机验证音频、系统画中画、前后台及 Range。当前 Windows 未提供 swiftc 和 xcodebuild。
-2. 在同一局域网的两台授权实体设备上检查发现、开放同步、同码/异码、撤销、无痕和手动接力。另需实体手机复核转屏掉帧及真实多音轨片源，TV 需 API 21+ 设备。未新增其他镜像或依赖。
-3. 临时 AVD panda_handoff_35 已关机，端口已释放，文件留在 .tmp/handoff-avd 和 .tmp/handoff-android。若复测，首启的 ImmersiveModeConfirmation 会抢焦点，应先处理教学提示。SwiftShader 曾在旋转时离线，改用推荐范围内的空闲端口、-gpu host -feature -Vulkan -no-window -no-audio -no-snapshot 后稳定。只操作本次 AVD，不关闭全局 ADB，不选择个人设备。
+1. 读取工作区规则、最新群记忆及本节，执行 git status --short --branch，检查 .github/workflows/ci.yml、build.yml、release.yml、android/app/build.gradle.kts、scripts/ 的安装包验证与 ios/ci，核实远端默认分支中可触发的工作流及 Android 实际 native ABI 内容。现有 key 若有只查配置名称，不输出值。无原生库时避免把两份同内容的通用 APK 冒充架构限定包。询问前先核实实际可行方案。
+2. 复用现有流程，局部实现测试构建入口并做本地校验，保持默认发布路径不变。按用户要求群内公开派工，重活分给不同成员，独立复核。若没有已批准的测试签名来源，优先考虑单次运行临时测试 key 同签两个包，说明跨次覆盖安装的限制。GitHub Actions 无法直接访问本机未提交改动，用户尚未明确授权提交和推送。请仅就必要的 Git 操作提出一个明确问题，建议经确认后创建独立非主分支、只提交相关改动并推至公开 origin 后执行测试构建，不合并、不发版；等待期间推进不依赖批准的本地工作。不要擅自改默认分支。
+3. 得到授权后按实际可用触发方式执行，核对运行 SHA、制品内容、签名及架构，给实际下载链接，公开汇报。若当前用户在新会话额外明确授权，以最新指令为准。
 
 ## 5. 关键约束与已排雷结论
 
-测试签名包仅供测试，不用于公开发布。后续复测请核对文件名与摘要，本轮和上轮版本号相同。
+执行项目 AGENTS.md 和全局规则，默认 grill-with-docs、grilling、domain-modeling，CodexHost 使用 codexhost-delegation。用户要求群内可见派工。保留工作区，不安装升级依赖或修改版本，不泄漏凭据；不在 master 提交，不自动发布，不混用正式密钥，绝不把 origin/dev 旧源码包视为当前成果。gh 已安装并登录。当前总控达到 78 次请求交接点。下文历史工作全部以群记忆为准，不再重跑历史开发。
 
-- 遵守用户全局与仓库 AGENTS.md，默认 grill-with-docs 及其两项依赖。用户明确要四阶段都推进、保留旧版模式并新增仅限配对、每次授权才允许保存直接播放的 MP4。无授权不得抓取受保护内容或扩展为 HLS 下载，不写敏感信息，不打印配对码。没有 commit/push 授权。锁定的 bonjour-service、fast-check 已获准补齐，其他安装需单独征得同意。
-- 第三轮用户明确批准锁定的 Electron 45.3.2 和一个 Android x86_64 手机平板镜像及临时 AVD、QA 包测试。两项安装均已完成。其他安装仍需单独获批。Gradle 使用本机缓存和上述离线命令，沙箱内插件缓存不可见时按规则申请升级权限。Playwright 临时配置复用现有 chromium-1234，无需下载。系统无 swiftc 和 xcodebuild，不能把 Chromium 模拟 iOS 当作真机。
-- 第三轮只读确认 Magpie 转发到 Pirten，最近一次计数 77，下一请求按 78 次规则交接。已结束 SDK 安装与构建测试。Context7 未提供，已查本地 Electron 类型、JDK 签名及 Apple 官方 FileHandle 和备份排除文档。新会话重新核对路由，不输出凭据或完整会话 ID。
+---
 
+# PandaTV 底层开发工程师交接（2026/12/30，群消息 31、32、38）
+
+## 1. 当前总目标与验收标准
+用户已授权弱网降画质、跨集音轨字幕、收藏更新与首个未看集。播放器代码已落地并通过桌面定向回归；审查要求的收藏主动刷新与完整目录已改，双端新增单测通过。当前唯一待做的本角色任务是完成最新工作区的最终独立验证及群内汇报，不要重派开发。以群记忆 28 及后续消息为准。前端设计师负责收藏 UI 和移动端打包回归，代码审查员做复核，总控负责收口。
+
+## 2. 已完成改动清单
+- src/renderer/Player.tsx（changeQuality、canMeasureStalls、restoreMediaTracks）、player-media.ts（RebufferWindow）、playback-preferences.ts（lowerQuality、matchingTrack、ViewingChoices）、PlaybackSession.tsx（按作品挂载的 choices）、PlayerTools.tsx（手选与导入）、styles/player.css 修改，新增 src/renderer/playback-tracks.ts。60 秒内三次真实卡顿才向有低档的线路提示；拒绝在会话内有效，接受保留进度且不改持久偏好。语言及轨道属性自动恢复，记住关闭字幕、缺失回退，外挂不跨集。
+- 新增 tests/playback-choices.test.ts，修改 e2e/quality-network.ts、e2e/quality.fixture.spec.ts，真实分片延迟和可重排的备用音频、字幕清单，测试降档、拒绝、跨集、换线、外挂隔离。
+- 群消息 38 新增修正：src/shared/api.ts、src/preload/index.ts、src/main/ipc.ts、src/mobile/bridge.ts 透传可选的第五项 'collection'，前端已接 availability(id, undefined, undefined, !play, 'collection')。src/main/playback/service.ts 与 src/mobile/playback.ts 的 availability 跳过单线快路径，主动检查刷新成功缓存，已有在途目录合并等待，普通播放保持快路径。修改 tests/playback-admission.test.ts、tests/mobile-playback.test.ts 各增加一条 refreshes successful ... collection catalogues 用例，覆盖 1/3 先到、2/4 后补、主动刷新、普通快速读取、完整目录复用和慢源异常。
+
+## 3. 已运行验证与真实结果
+- 播放器阶段 .tmp/phase3-desktop/build2.log、typecheck3.log、rules.log 通过。desktop2.log 11/11；unit-serial.log 7 文件 194/194。此前与 Electron 并发导致 tests/playback-admission.test.ts:662 的路径时序断言多出一次请求，串行原断言整组通过，再单独 3/3，见 isolation-1.log 至 isolation-3.log，未改阈值。
+- 收藏目录改动后 npm.cmd run typecheck 通过，见 .tmp/phase3-desktop/collection-typecheck.log（在追加测试和移动 IPC 入参校验顺序之前）。npm.cmd run test:quick -- tests/playback-admission.test.ts tests/mobile-playback.test.ts -t 'refreshes successful .* collection catalogues' 为 2/2 通过，见 collection-unit.log。
+- 未做新增测试后的最终 typecheck、全量 Vitest、规则、完整桌面重建及 Electron；旧 out/ 早于收藏目录修正，不能作为本轮最终产物。
+
+## 4. 未完成事项与下一步第一条指令
+1. 阅读最新群消息、群记忆和适用规则，git status --short --branch，检查以上相关文件实际 diff，向群聊总控说明已接手。保持与前端分工，通知其接口已落地，可做移动构建。
+2. 在仓库根目录按顺序独立运行 npm.cmd run versions:check、npm.cmd run typecheck、npm.cmd run check:rules、git diff --check、npm.cmd run test:quick、.\node_modules\.bin\electron-vite.cmd build。不要与 Electron 同时跑全量单测。把真实日志分别写入 .tmp/phase3-desktop/final-*.log；若某项失败定位原因，勿改并行工作或放宽断言。
+3. PowerShell 设置进程级 $env:PANDA_E2E_HIDE_WINDOW='1'; $env:PANDA_E2E_SILENT_OUTPUT='1' 后 npm.cmd run test:e2e:fixture -- --workers=1 --reporter=list --output=.tmp/phase3-desktop/final-results --grep 'weak network|language tracks|an advancing HLS|HLS fills the forward buffer|adds late lines|a viewer can choose another|a manual line choice|real HLS decoding completes|a fully buffered film|failed manual source'；有余力顺序补跑 node .tmp/phase2-desktop/offline-smoke.cjs。最终向群聊总控公开汇报全量、构建、Electron 结果与日志，并请复核目录修正。
+
+## 5. 关键约束与已排雷结论
+- 此前 40 项及本轮改动均保留，不安装、不升级、不改版本、不清理、不提交、不发布，不碰独立 TV，不覆盖前端的 dist-mobile/。本角色独占 out/。npm run build:bundle 会重写版本镜像，因此先 versions:check 再直接 electron-vite build。
+- 当前 Windows Node 24，rg 不可用，使用 git grep 或 Select-String。apply_patch.bat 传多行可能失败，使用 $patchExe=(Get-Content (Get-Command apply_patch).Source)[1].Split('"')[1] 后 & $patchExe --codex-run-as-apply-patch $patch。Context7 超时，HLS 事件已核查 node_modules/hls.js/src 的源码。
+- 旧交接从下方开始，仅供参考，前端已在新会话完成第一阶段收藏实现，不要重做。新的群聊任务仅需底层角色新会话继续处理。本次触发 78 次安全交接；不得打印原始请求、完整会话标识或凭证。
+
+---
+
+# PandaTV 收藏页交接（2026/12/30，前端设计师，群消息 31、32）
+
+## 1. 当前总目标与验收标准
+用户已授权前三项。前端设计师负责收藏「有更新」筛选、区分新增和未看、进入实际可播的首个未看集。兼容缺集、稳定 episodeKey、旧数据、已看和播放进度，确认更新保留历史，保留分类和分页，避免逐部请求。桌面、手机和平板共用，不碰独立 TV。播放器弱网和音轨字幕偏好由底层开发工程师独立负责。
+
+## 2. 已完成改动清单
+本轮刚收到任务即触发会话门槛，尚未改动本轮功能代码。仅在 HANDOFF.md 开头新增本次交接，保留旧记录。上一轮五项已由总控验收，禁止重复实施或覆盖已有改动。群记忆版本 25 及之后的内容优先于旧记录。
+
+## 3. 已运行验证与真实结果
+本轮仅核对工作区状态和分工，尚无本轮测试。上轮移动端正式 Chromium 21/21、附加三尺寸复测 12/12、请求分类 12/12，294 项完整性校验通过。日志 .tmp/phase2-mobile/final-*.log、category.log、category-verify.log。上轮首次平板两次请求未能追溯，后续未复现。上轮数据不能替代本轮测试。
+
+## 4. 未完成事项与下一步第一条指令
+1. 读取群记忆、AGENTS.md、git status 及 git diff，定位 LibraryPage、收藏卡片、library.ts、历史和收藏状态、目录 episodeNumbers/episodeKeys 及现有测试，明确真实数据流后按群消息 32 实现。
+2. 仅修改 pages.tsx、LibraryTools.tsx、components.tsx、library.ts、play-tools.css/mobile.css、必要收藏状态/类型、收藏测试、e2e/mobile.spec.ts 及 mobile-fixture.ts。避免覆盖其他人已有改动。验证新增基线和未看集独立、补集、重排、旧数据、分类、分页、确认不改历史、直达未看集。
+3. 执行项目类型检查和定向 Vitest，独占 dist-mobile/ 移动构建、verify 和 Playwright 生产包手机平板回归，日志另放 .tmp/phase3-mobile/。完成后回群点名总控汇报，由总控协调最终集成。
+
+## 5. 关键约束与已排雷结论
+新会话请只续接收藏页任务。勿重复派发，勿修改播放器及 out/，勿安装依赖、改版本、清理工作区、提交或发布。项目已有 .tmp/resume-pw.config.ts 复用本机 Chromium 1234，.tmp/phase2-mobile/check.config.ts 隔离了会清理旧文件的全局初始化，需传独立 --output。使用网络或 IPC 夹具，不能伪造 UI。先 npm.cmd run versions:check，版本已一致则依序执行 node scripts/mobile-bundle.mjs prepare、.\node_modules\.bin\vite.cmd build --config vite.mobile.config.ts、node scripts/mobile-bundle.mjs stamp、node scripts/check-bundles.mjs mobile、node scripts/mobile-bundle.mjs verify。并行源码变化将导致校验拦截，应由总控在冻结后协调最终复建。
+
+---
+
+下文为此前阶段历史交接，旧待办均已由群消息 30 和群记忆更新。
+
+# PandaTV 播放与离线体验交接（2026/12/30）
+
+## 1. 当前总目标与验收标准
+
+用户已确认执行上一轮建议的全部五项功能，并安排独立调研。平台为共用播放器的手机、平板和桌面。须让用户能明确授权批量选集、排队、取消和重试，设置仅 Wi-Fi 与缓存空间上限、得到空间不足提示，在离线模式使用统一播放器续播、倍速和手势，拖动时看到真实画面并可细调，在诊断中看到前向缓冲、实测网速和换源原因。另交付有官方资料支持、排除已实现和本轮五项的下一轮建议。以真实打包 UI、网络或 IPC 夹具和定向回归为验收依据。
+
+## 2. 已完成改动清单
+
+分支 dev，仓库 D:\Work\workSpace\app\PandaTv。前一轮 22 个文件均未提交，须保留。下面为本轮启动时的基线，交接文档更新后开发线程会继续落地新改动。
+
+- src/renderer/App.tsx、src/renderer/pages.tsx、src/renderer/LibraryTools.tsx、src/renderer/PlayerTools.tsx、src/renderer/styles/play-tools.css 修改。libraryPaths、LibraryPage、OfflineLibrary，新增 #/me/offline 和设置直达，支持本机授权 MP4 管理、播放、取消、删除、读取重试、空间和状态。
+- src/shared/playback-lines.ts 新增。PlaybackLines、firstCatalogue、needsMoreEpisodes 实现本机已起播线路记忆和有界查询，记录不进入同步。
+- src/main/index.ts、src/main/state.ts、src/main/playback/service.ts、src/mobile/bridge.ts、src/mobile/user-store.ts、src/mobile/playback.ts 修改。confirmPlayback、lineCatalogue、choose、resolveEpisode 接入首帧确认、进度写入与缓存，重启、续播、下一集先走同作品线路，失效、缺集、慢、冷却时回退，保留唯一慢源。
+- src/renderer/Player.tsx、src/renderer/components.tsx、src/renderer/player-model.ts、src/renderer/styles/player.css、src/renderer/styles/mobile.css、src/mobile/styles.css 修改。PlayerMedia、SelectMenu、loadLines 延迟完整选源，unplayedBufferedRanges、latestBufferedEnd 按真实缓冲区间绘制段和可见端点。
+- tests/mobile-playback.test.ts、tests/playback-admission.test.ts、e2e/mobile.spec.ts 修改，tests/player-model.test.ts 新增。覆盖双端恢复先后顺序、降级、离线列表、旧 WebView、跨重启双源、实际半程缓冲与像素位置。总控已将 videoHost 改为在网络端暂停后半段，避免持续下载导致测量漂移。
+- 本轮 5 项功能已有工作区实现，当前处于审查与集成修复，尚未验收。以下是 2026/12/30 最新增量。旧版原生调试与构建细节可用 git show HEAD:HANDOFF.md 查看。
+
+- 缓存队列线程修改 src/shared/offline.ts、src/shared/api.ts、src/main/index.ts、src/main/ipc.ts、src/main/playback/service.ts、src/preload/index.ts、src/mobile/bridge.ts、src/mobile/playback.ts、src/renderer/LibraryTools.tsx、src/renderer/PlayerTools.tsx、src/renderer/styles/play-tools.css。offlineCache、enqueue、run、settle、offlineWifi 涉及队列、重试、Wi-Fi 与可用空间。修改 android/app/src/main/java/app/panda/mobile/LocalProxyServer.kt、android/app/src/test/java/app/panda/mobile/LocalProxyServerTest.kt、ios/App/LocalProxyServer.swift、ios/Tests/PandaShellTests.swift，新增 ios/App/PrivacyInfo.xcprivacy 和 tests/offline.test.ts；另改 tests/mobile-playback.test.ts、tests/playback-admission.test.ts、e2e/mobile-fixture.ts、e2e/mobile.spec.ts。
+- 统一离线播放新增 src/renderer/OfflinePlayer.tsx、tests/offline-player.test.ts，修改 src/renderer/Player.tsx、src/renderer/LibraryTools.tsx、src/renderer/styles/play-tools.css 和 e2e/mobile.spec.ts。OfflineMedia、watchOfflineVideo、loadOffline、saveOfflinePosition 复用共用控件和本机视频。因 Android ServerSocket(0)、iOS port:any，断点已由 localStorage 改为 offlineCache 串行写入索引 position，同时改了上述共享 API、缓存及主进程和 preload。已看到挂载后显式设置 src / load / play。
+- 预览诊断线程已完成，修改 src/renderer/Player.tsx、src/renderer/PlayerTools.tsx、src/renderer/styles/player.css、src/renderer/styles/mobile.css、e2e/mobile.spec.ts，新增 src/renderer/player-media.ts 和 tests/player-media.test.ts。PreviewFrames 最多保留 100 张已解码画面，未采样位置只显示 0.1 秒时间。scrubPoint、FRAG_LOADED 和 observeVideoDownloads 负责细调与实测网速，数据不可用时不伪造。
+- 用户明确要求在群里看到派工，已在群内公开分派验收和追加调研。读取最新群记忆和群消息。底层开发工程师独占 out/、全套 Vitest、Electron，前端设计师独占 dist-mobile/、移动 E2E 和布局。代码审查员已回报 4 项 P2，数据侦察员已核查建议。保留三条开发线程的文件职责，禁止重派相同开发。通过普通群消息点名让相关成员行动，CLI 的 local 身份 group post 被拒绝。
+
+## 3. 已运行验证与真实结果
+
+最新一轮为进行中的结果。较早版本 .tmp/phase2-desktop/unit2.log 650/650、desktop5.log 7/7，.tmp/phase2-mobile/mobile.log 19/20，唯一失败为断网 localVideo.currentTime Expected > 0, Received 0，layout2.log 中 readyState=4 paused=true。后续已改挂载时序，delay.log 中定向 4/4，需最终移动复测。审查员实测跨端口恢复 33 秒、无痕未覆盖。typecheck5.log 中 tests/offline-player.test.ts:101-102 报 TS2550 Promise.withResolvers 不可用，已要求原线程修正，查看较新的日志。队列线程此前反馈 Android Kotlin 编译与 2 项代理测试通过，最终版本及 iOS 编译尚须核对。前一轮的验证如下。
+
+
+- npm.cmd run typecheck、npm.cmd run check:rules、git diff --check 通过。npm.cmd run test:quick 为 54 文件 631/631，定向 175/175。日志 .tmp/playback-all-unit.log、.tmp/playback-targeted.log。
+- npm.cmd run build:bundle、npm.cmd run build:mobile、node scripts/mobile-bundle.mjs verify 成功。构建中改源码曾出现 Web inputs changed during build，已在冻结生产代码后重建。勿同步过期包。
+- Electron 串行 7/7，移动 Chromium 18/18，缓冲测试复跑 3/3，旧版 WebView 兼容样式最后纳入移动构建后关键 4/4。日志 .tmp/resume-integration-2/desktop.log、mobile-final.log、stable-buffer.log、mobile-rebuild.log、mobile-recheck.log。未做 WebKit、原生真机、真实网络测速或 TV 验证。未打包新 APK。
+- 旧包重载会额外请求 A 目录和 A 媒体，基线已验证首播 B 后重载续播 12 秒、下一集只访问 B，手动选源仍能看两源。旧的像素误差 13.27px 已通过固定网络下载边界解决，未放宽容差。
+
+## 4. 未完成事项与下一步第一条指令
+
+**最新下一步第一条指令** 先使用 codexhost-delegation 的 thread list 按下列名称查询现有线程，thread read 原队列和离线线程，同时看群消息与 .tmp/phase2-desktop、.tmp/phase2-mobile 最新日志。不要按旧基线重复派工，等待两个原作者修正后，公开请群里代码审查员复核、底层开发工程师与前端设计师各完成一次最终集成。移动端筛选须追加 mobile timeline previews，检查批量授权、换端口离线续播、首播、无痕、删除、实际细调与诊断。不要无休止重建中间版本。
+
+四个 P2 已派回原缓存队列线程，检查其结果和对应回归：重试写入 512KiB 后强退时索引仍有 failure 的文件漏计；取消下载卡在共享目录等待阻塞下一项；macOS/Linux 无法判断 Wi-Fi 却允许开启；等待响应时删除已缓存文件不更新可用空间。另一个离线线程正在处理 TS2550 和断网首播。调研完成，已独立核对 Plex 弱网与音轨、Kodi 首个未看集、Apple 临时字幕官方说明。收藏更新要按真实可播集合考虑缺集，另有流量连播确认、无人操作暂停、字幕字号对比、首页隐私。均只作为下一阶段建议，不实施。
+
+1. 阅读本文件和上述关键源码，先运行 git status --short --branch，再用 codexhost-delegation 核对四个现存线程，禁止重复派发。PowerShell 中若环境变量缺失，用 $cli = "$env:LOCALAPPDATA/Programs/codexhost/bin/codexhost.exe"。用 & $cli thread list --cwd (Get-Location).Path --limit 40 --format compact 按以下精确任务名在内部匹配，保留 thread 引用以便 thread read、thread send 原线程补正或 thread wait。禁止向输出、日志、交接文件展示完整会话 ID 或凭证。任务均在当前共享目录，不是独立 worktree。
+   - 批量缓存队列与网络空间策略。负责 src/shared/offline.ts、src/shared/api.ts、必要 main/preload/mobile/原生桥、LibraryTools 缓存列表及设置、PlayerTools 缓存按钮、批量选集、Wi-Fi 与空间管理和对应测试。新 OfflineItem 可选 workId、episode、episodeKey 等须兼容旧索引。
+   - 共用播放器离线续播与手势。负责 Player.tsx 离线入口、LibraryTools.tsx 的 selectedRow 播放区、离线播放器与续播和回归。断网不得请求远端元数据、竞速或弹幕。兼容旧缓存和无痕，按缓存 key 处理本机进度。
+   - 拖动缩略预览和实时播放诊断。负责 Player.tsx 时间轴/诊断事件、PlayerTools 诊断区、对应样式与测试。真实画面、限频取消、精细定位和可用性降级，不用缓冲增长冒充网速。
+   - 视频产品第二轮增量调研。只读，查至少三家官方资料，给出 4 至 6 个增量建议、现状差距、验收、成本优先级及直接链接。结果从该线程最终消息取回，独立抽核后归纳。
+2. 先复核接口和并行文件边界，重点抽查 Player.tsx、PlayerTools.tsx、LibraryTools.tsx、e2e/mobile.spec.ts 是否互相覆盖。督促原线程补齐定向测试。检查批量任务不会挤掉在线播放的手选/进度，切换网络停止传输、空间不足不自动删除、单项失败继续，离线和拖动预览不泄漏媒体地址。未满足时用 thread send 返回原线程。
+3. 等生产修改稳定后统一完成 typecheck、规则、定向和全量 Vitest，两端构建及 UI 回归。运行 .\node_modules\.bin\playwright.cmd test --config=.tmp/resume-pw.config.ts --project=mobile-chromium --workers=1 --grep "playback regression|offline cache|buffered|legacy Android WebView bundle|compact tablet playback|long mobile series|mobile details auto-start" 并包含新增测试。桌面 npm.cmd run test:e2e:fixture -- --workers=1 --grep "HLS fills the forward buffer|adds late lines|a viewer can choose another|a manual line choice|real HLS decoding completes|a fully buffered film|failed manual source" 及新增测试。涉及原生代码按项目约定做编译或说明实际环境阻塞。独立抽检、更新房间记忆、用中文报告成果及调研。
+
+## 5. 关键约束与已排雷结论
+
+- 按 AGENTS.md 与用户默认 grill-with-docs、grilling、domain-modeling 工作。用户已确认五项方案，不重复询问。全程不装工具、依赖，不升级，不提交或推送，不碰无关文件，不直接覆盖并行修改。当前交接因用户 78 次硬门禁触发。
+- 保持合法授权的本机代理 MP4 限制。原来每文件 2 GiB、总计默认 8 GiB、最多 100 条、单项传输。不得持久化媒体 URL、凭证或代理令牌，不自动清理用户下载。缓存队列与在线播放预读是两个机制。
+- Node 24，rg 不可用，使用 git grep。Playwright 期望 Chromium 1255，但现有 .tmp/resume-pw.config.ts 复用已安装 1234，可跑 Chromium；不要自动安装 WebKit 或其他工具。项目 E2E 仅在网络或 IPC 边界夹具，不能伪造视频 DOM 或直接替换内部业务。构建产物 out/ 与 dist-mobile/ 不并发覆盖。
+- 当前群命令可用本机 CLI 读写群记忆，group post 以本机 CLI 身份被拒绝，已通过 delegate start --harness codex 创建四条独立工作线程。请按任务名称续接。搜索服务不可用时可用 curl.exe 直接核对可访问的官方帮助页。上轮已核对 Apple TV 下载、Plex 移动下载和 YouTube 精确拖动。
