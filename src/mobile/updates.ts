@@ -10,6 +10,7 @@ const POLL_INTERVAL_MS = 150
 const MAX_DOWNLOAD_POLL_MS = 10 * 60 * 1000
 const MAX_POLL_ERRORS = 5
 const MAX_ASSET_BYTES = 512 * 1024 * 1024
+const MAX_APK_BYTES = 256 * 1024 * 1024
 
 interface UpdateManifestFile {
   name?: string
@@ -32,11 +33,15 @@ export interface MobileUpdateAsset {
   url: string
   size: number
   sha256?: string
+  notes?: string
   releaseUrl: string
 }
 
 interface NativeUpdateStatus {
   status?: string
+  phase?: UpdateDownloadProgress['phase']
+  route?: number
+  bytesPerSecond?: number
   name?: string
   transferred?: number
   total?: number
@@ -54,7 +59,8 @@ export interface MobileUpdaterDeps {
 
 export interface MobileUpdaterController {
   checkUpdate: () => Promise<UpdateResult>
-  downloadUpdate: (onProgress?: (progress: UpdateDownloadProgress) => void) => Promise<boolean>
+  downloadUpdate: (onProgress?: (progress: UpdateDownloadProgress) => void, route?: number) => Promise<boolean>
+  stopUpdate: (discard: boolean) => Promise<void>
   installUpdate: (emitNotice?: (notice: AppNotice) => void) => Promise<void>
   openReleases: () => Promise<void>
 }
@@ -81,20 +87,24 @@ function selectedPlatform(platform: MobilePlatform): 'android' | 'ios' {
 function parseManifestAsset(data: UpdateManifest, platform: MobilePlatform): MobileUpdateAsset | undefined {
   const target = selectedPlatform(platform)
   const bundleId = target === 'android' ? 'app.panda.mobile' : 'app.panda.ios'
-  if (data.platform !== target || data.bundleId !== bundleId || typeof data.version !== 'string' ||
+  if (!data || data.platform !== target || data.bundleId !== bundleId || typeof data.version !== 'string' ||
       !/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(data.version)) return undefined
   if (typeof data.notes !== 'string' || !data.notes.trim()) return undefined
   const file = data.files?.[target]
+  const maxBytes = target === 'android' ? MAX_APK_BYTES : MAX_ASSET_BYTES
   if (!file || typeof file.name !== 'string' || matchMobileAssetVersion(file.name, platform) !== data.version ||
-      !Number.isSafeInteger(file.size) || (file.size ?? 0) < 1 || (file.size ?? 0) > MAX_ASSET_BYTES ||
+      typeof file.size !== 'number' || !Number.isSafeInteger(file.size) || file.size < 1 || file.size > maxBytes ||
       typeof file.sha256 !== 'string' || !ASSET_DIGEST.test(file.sha256)) return undefined
-  const directory = target === 'android' ? 'android' : 'ios'
-  const packageUrl = UPDATE_ROOT + directory + '/releases/' + data.version + '/' + file.name
-  const url = target === 'ios' && file.installManifest === 'manifest.plist'
-    ? 'itms-services://?action=download-manifest&url=' + encodeURIComponent(UPDATE_ROOT + 'ios/releases/' + data.version + '/manifest.plist')
-    : packageUrl
-  return { version: data.version, name: file.name, url, size: file.size!, sha256: file.sha256,
-    releaseUrl: UPDATE_ROOT + directory + '/' }
+  const releaseUrl = UPDATE_ROOT + target + '/'
+  const directory = releaseUrl + 'releases/' + data.version + '/'
+  let url = directory + file.name
+  if (target === 'ios' && file.installManifest === 'manifest.plist' && !file.name.endsWith('-unsigned.ipa')) {
+    url = 'itms-services://?action=download-manifest&url=' + encodeURIComponent(directory + 'manifest.plist')
+  }
+  return {
+    version: data.version, name: file.name, url, size: file.size, sha256: file.sha256,
+    notes: data.notes.trim(), releaseUrl,
+  }
 }
 
 const defaultSleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
@@ -107,16 +117,21 @@ export function createMobileUpdater(deps: MobileUpdaterDeps = {}): MobileUpdater
   const pollIntervalMs = deps.pollIntervalMs ?? POLL_INTERVAL_MS
   const sleep = deps.sleep ?? defaultSleep
 
+  let active: AbortController | undefined
+  let startRequest: Promise<Response> | undefined
   let pendingAsset: MobileUpdateAsset | undefined
   let latestReleaseUrl: string | undefined
 
   const checkUpdate = async (): Promise<UpdateResult> => {
+    if (active) throw new Error(extra.updateFailed)
+    pendingAsset = undefined
+    latestReleaseUrl = undefined
     const cfg = getConfig()
     const target = selectedPlatform(cfg.platform)
     const manifestUrl = UPDATE_ROOT + target + '/latest.json'
     let latest: MobileUpdateAsset | undefined
     try {
-      const response = await fetchUpstream(manifestUrl, { timeoutMs: 8500 })
+      const response = await fetchUpstream(manifestUrl, { timeoutMs: 8500, publicOnly: true, followRedirects: false })
       if (response.status < 200 || response.status >= 300 || response.url !== manifestUrl) {
         throw new Error('Update manifest request failed')
       }
@@ -125,28 +140,29 @@ export function createMobileUpdater(deps: MobileUpdaterDeps = {}): MobileUpdater
       throw new Error(extra.updateFailed)
     }
 
-    if (!latest) {
-      pendingAsset = undefined
-      latestReleaseUrl = undefined
-      return { status: 'unpublished' }
-    }
+    if (!latest) return { status: 'unpublished' }
 
     latestReleaseUrl = latest.releaseUrl
     if (compareVersions(latest.version, cfg.version) > 0) {
       pendingAsset = latest
-      return { status: 'available', version: latest.version, canOpenReleases: true, canDownload: true }
+      return {
+        status: 'available', version: latest.version, canOpenReleases: true, canDownload: true,
+        size: latest.size, notes: latest.notes, external: target === 'ios',
+        // 共用界面会给复制的 APK 链接拼接 GitHub 镜像前缀，直连地址仅交给原生下载器。
+        url: target === 'ios' ? latest.url : undefined,
+      }
     }
 
-    pendingAsset = undefined
     return { status: 'current', version: cfg.version, canOpenReleases: true }
   }
 
-  const downloadUpdate = async (onProgress?: (progress: UpdateDownloadProgress) => void): Promise<boolean> => {
+  const download = async (signal: AbortSignal, onProgress?: (progress: UpdateDownloadProgress) => void, route?: number): Promise<boolean> => {
     const cfg = getConfig()
     const asset = pendingAsset
     if (!asset) return false
 
-    if (cfg.platform === 'ios' || cfg.platform === 'ipados') {
+    if (cfg.platform !== 'android') {
+      // 独立清单由系统处理 OTA 或外部下载，即使新版壳支持 IPA 传输也不进入镜像下载器。
       await openUrl(asset.url)
       return false
     }
@@ -155,7 +171,7 @@ export function createMobileUpdater(deps: MobileUpdaterDeps = {}): MobileUpdater
       throw new Error(extra.updateDownloadFailed)
     }
 
-    const startRes = await localFetch(`${cfg.origin}/__panda/update/download`, {
+    startRequest = localFetch(`${cfg.origin}/__panda/update/download`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json; charset=utf-8',
@@ -166,15 +182,18 @@ export function createMobileUpdater(deps: MobileUpdaterDeps = {}): MobileUpdater
         url: asset.url,
         size: asset.size,
         sha256: asset.sha256,
+        route,
       }),
     })
+    const startRes = await startRequest
+    if (signal.aborted) return false
     if (!startRes.ok) throw new Error(extra.updateDownloadFailed)
 
     const initial = (await startRes.json()) as NativeUpdateStatus
     const emitProgress = (snapshot: NativeUpdateStatus) => {
       const total = typeof snapshot.total === 'number' && snapshot.total > 0 ? snapshot.total : asset.size
       const transferred = typeof snapshot.transferred === 'number' && snapshot.transferred >= 0 ? Math.min(snapshot.transferred, total) : 0
-      onProgress?.({ transferred, total })
+      onProgress?.({ transferred, total, phase: snapshot.phase, route: snapshot.route, bytesPerSecond: snapshot.bytesPerSecond })
     }
 
     if (initial.status === 'ready') {
@@ -186,12 +205,14 @@ export function createMobileUpdater(deps: MobileUpdaterDeps = {}): MobileUpdater
     }
     emitProgress(initial)
 
-    const deadline = Date.now() + MAX_DOWNLOAD_POLL_MS
+    let deadline = Date.now() + MAX_DOWNLOAD_POLL_MS
     let lastTransferred = initial.transferred ?? -1
+    let lastPhase = initial.phase
     let consecutiveErrors = 0
 
     while (Date.now() < deadline) {
       await sleep(pollIntervalMs)
+      if (signal.aborted) return false
       let snapshot: NativeUpdateStatus
       try {
         const res = await localFetch(`${cfg.origin}/__panda/update/status`, {
@@ -207,6 +228,8 @@ export function createMobileUpdater(deps: MobileUpdaterDeps = {}): MobileUpdater
         continue
       }
 
+      if (signal.aborted) return false
+      if (snapshot.name && snapshot.name !== asset.name) throw new Error(extra.updateDownloadFailed)
       if (snapshot.status === 'ready') {
         emitProgress({ transferred: asset.size, total: asset.size })
         return true
@@ -215,13 +238,43 @@ export function createMobileUpdater(deps: MobileUpdaterDeps = {}): MobileUpdater
         throw new Error(extra.updateDownloadFailed)
       }
       const transferred = snapshot.transferred ?? 0
-      if (transferred !== lastTransferred) {
+      if (transferred !== lastTransferred || snapshot.phase !== lastPhase) {
+        deadline = Date.now() + MAX_DOWNLOAD_POLL_MS
+        lastPhase = snapshot.phase
         lastTransferred = transferred
         emitProgress(snapshot)
       }
     }
 
     throw new Error(extra.updateDownloadFailed)
+  }
+
+  const downloadUpdate = async (onProgress?: (progress: UpdateDownloadProgress) => void, route?: number) => {
+    if (active) throw new Error(extra.updateDownloadFailed)
+    const controller = new AbortController()
+    active = controller
+    try {
+      const ready = await download(controller.signal, onProgress, route)
+      return !controller.signal.aborted && ready
+    } catch (error) {
+      if (controller.signal.aborted) return false
+      throw error
+    } finally {
+      active = undefined
+      startRequest = undefined
+    }
+  }
+
+  const stopUpdate = async (discard: boolean) => {
+    const cfg = getConfig()
+    const asset = pendingAsset
+    if (!asset || !cfg.token || cfg.platform !== 'android') return
+    await startRequest?.catch(() => {})
+    const response = await localFetch(`${cfg.origin}/__panda/update/${discard ? 'cancel' : 'pause'}`, {
+      method: 'POST', headers: { 'X-Panda-Token': cfg.token },
+    })
+    if (!response.ok) throw new Error(extra.updateDownloadFailed)
+    active?.abort()
   }
 
   const installUpdate = async (emitNotice?: (notice: AppNotice) => void): Promise<void> => {
@@ -256,5 +309,5 @@ export function createMobileUpdater(deps: MobileUpdaterDeps = {}): MobileUpdater
     await openUrl(latestReleaseUrl ?? (UPDATE_ROOT + selectedPlatform(getConfig().platform) + "/"))
   }
 
-  return { checkUpdate, downloadUpdate, installUpdate, openReleases }
+  return { checkUpdate, downloadUpdate, stopUpdate, installUpdate, openReleases }
 }

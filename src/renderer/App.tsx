@@ -398,7 +398,7 @@ function AppContent() {
       if (active && result.status === 'available') notify(fmt(extra.updateAvailable, { v: result.version }))
     }).catch(() => {})
     return () => { active = false }
-  }, [platform, notify])
+  }, [platform]) // 提示出现时 notify 会变化，启动检查只随平台变化触发。
   const formFactor = useDeviceLayout(platform)
   const isPhone = formFactor === 'phone'
   const playing = route.path.match(/^\/play\/([^/]+)(?:\/(\d+))?$/)

@@ -77,66 +77,133 @@ describe('mobile update helpers', () => {
 })
 
 describe('createMobileUpdater', () => {
+  const androidManifest = {
+    platform: 'android', bundleId: 'app.panda.mobile', version: '1.2.2', notes: '优化更新',
+    files: { android: { name: 'Panda-Android-1.2.2.apk', size: 5000, sha256: SHA_A } },
+  }
+
   it('checks the hosted manifest, downloads the verified Android APK, and launches the installer', async () => {
     const manifestUrl = UPDATE_ROOT + 'android/latest.json'
-    const fetchUpstream = vi.fn().mockResolvedValue(jsonUpstream({
-      platform: 'android', bundleId: 'app.panda.mobile', version: '1.2.2', notes: '优化更新',
-      files: { android: { name: 'Panda-Android-1.2.2.apk', size: 5000, sha256: SHA_A } },
-    }, manifestUrl))
-    const localFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input).endsWith('/__panda/update/download')) {
-        expect(JSON.parse(String(init?.body))).toEqual({
-          name: 'Panda-Android-1.2.2.apk',
-          url: UPDATE_ROOT + 'android/releases/1.2.2/Panda-Android-1.2.2.apk',
-          size: 5000,
-          sha256: SHA_A,
-        })
-        return new Response(JSON.stringify({ status: 'ready', transferred: 5000, total: 5000 }), { status: 200 })
-      }
-      if (String(input).endsWith('/__panda/update/install')) return new Response(JSON.stringify({ status: 'launched' }), { status: 200 })
-      return new Response('Not Found', { status: 404 })
-    }) as unknown as typeof fetch
+    const fetchUpstream = vi.fn().mockResolvedValue(jsonUpstream(androidManifest))
+    const openUrl = vi.fn()
+    const localFetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ status: 'downloading', transferred: 0, phase: 'downloading' }))
+      .mockResolvedValueOnce(Response.json({ status: 'downloading', transferred: 5000, phase: 'downloading', route: 0, bytesPerSecond: 2000 }))
+      .mockResolvedValueOnce(Response.json({ status: 'downloading', transferred: 5000, phase: 'verifying' }))
+      .mockResolvedValueOnce(Response.json({ status: 'ready' }))
+      .mockResolvedValueOnce(Response.json({ status: 'launched' }))
+    const progress: UpdateDownloadProgress[] = []
     const updater = createMobileUpdater({
-      getConfig: () => makeConfig('android', '1.2.1'), fetchUpstream, localFetch, sleep: async () => {},
+      getConfig: () => makeConfig('android'), fetchUpstream, localFetch, openUrl, sleep: async () => {},
     })
-    expect(await updater.checkUpdate()).toEqual({ status: 'available', version: '1.2.2', canOpenReleases: true, canDownload: true })
-    expect(fetchUpstream).toHaveBeenCalledWith(manifestUrl, { timeoutMs: 8500 })
-    expect(await updater.downloadUpdate()).toBe(true)
+
+    expect(await updater.checkUpdate()).toMatchObject({
+      status: 'available', version: '1.2.2', canOpenReleases: true, canDownload: true,
+      size: 5000, notes: '优化更新', external: false,
+    })
+    expect(fetchUpstream).toHaveBeenCalledTimes(1)
+    expect(fetchUpstream).toHaveBeenCalledWith(manifestUrl, { timeoutMs: 8500, publicOnly: true, followRedirects: false })
+    expect(localFetch).not.toHaveBeenCalled()
+    expect(await updater.downloadUpdate(value => progress.push(value), 3)).toBe(true)
+    expect(JSON.parse(localFetch.mock.calls[0]![1].body)).toEqual({
+      ...androidManifest.files.android, route: 3,
+      url: UPDATE_ROOT + 'android/releases/1.2.2/Panda-Android-1.2.2.apk',
+    })
+    expect(progress).toMatchObject([
+      { transferred: 0, total: 5000, phase: 'downloading' },
+      { transferred: 5000, total: 5000, phase: 'downloading', route: 0, bytesPerSecond: 2000 },
+      { transferred: 5000, total: 5000, phase: 'verifying' },
+      { transferred: 5000, total: 5000 },
+    ])
     await updater.installUpdate()
+    expect(localFetch).toHaveBeenLastCalledWith(expect.stringMatching(/\/update\/install$/), expect.objectContaining({ method: 'POST' }))
+    await updater.openReleases()
+    expect(openUrl).toHaveBeenCalledWith(UPDATE_ROOT + 'android/')
+  })
+
+  it('keeps the ready APK and reports the Android installation permission prompt', async () => {
+    const localFetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ status: 'ready' }))
+      .mockResolvedValueOnce(Response.json({ status: 'permission' }))
+    const updater = createMobileUpdater({
+      getConfig: () => makeConfig('android'), fetchUpstream: async () => jsonUpstream(androidManifest), localFetch,
+    })
+    const notices: AppNotice[] = []
+    await updater.checkUpdate()
+    expect(await updater.downloadUpdate()).toBe(true)
+    await updater.installUpdate(notice => notices.push(notice))
+    expect(notices).toEqual([{ code: 'UPDATE_INSTALL_PERMISSION', message: extra.updateInstallPermissionHint }])
+  })
+
+  it.each([false, true])('stops the Android transfer with discard=%s and rejects overlapping requests', async discard => {
+    const localFetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ status: 'downloading' }))
+      .mockResolvedValueOnce(Response.json({ status: 'idle' }))
+    const updater = createMobileUpdater({
+      getConfig: () => makeConfig('android'), fetchUpstream: async () => jsonUpstream(androidManifest), localFetch,
+    })
+    await updater.checkUpdate()
+    const downloading = updater.downloadUpdate()
+    await expect(updater.checkUpdate()).rejects.toThrow(extra.updateFailed)
+    await expect(updater.downloadUpdate()).rejects.toThrow(extra.updateDownloadFailed)
+    await updater.stopUpdate(discard)
+    await expect(downloading).resolves.toBe(false)
+    const action = discard ? 'cancel' : 'pause'
+    expect(localFetch).toHaveBeenLastCalledWith(makeConfig('android').origin + '/__panda/update/' + action, expect.objectContaining({ method: 'POST' }))
+  })
+
+  it('drops a pending APK if a new check is redirected and never falls back to another feed', async () => {
+    const fetchUpstream = vi.fn()
+      .mockResolvedValueOnce(jsonUpstream(androidManifest))
+      .mockResolvedValueOnce(jsonUpstream(androidManifest, 'https://other.example/latest.json'))
+    const localFetch = vi.fn()
+    const updater = createMobileUpdater({ getConfig: () => makeConfig('android'), fetchUpstream, localFetch })
+    await updater.checkUpdate()
+    await expect(updater.checkUpdate()).rejects.toThrow(extra.updateFailed)
+    expect(fetchUpstream).toHaveBeenCalledTimes(2)
+    await expect(updater.downloadUpdate()).resolves.toBe(false)
+    expect(localFetch).not.toHaveBeenCalled()
   })
 
   it.each<MobilePlatform>(['ios', 'ipados'])('opens the hosted IPA on %s', async platform => {
     const manifestUrl = UPDATE_ROOT + 'ios/latest.json'
     const openUrl = vi.fn().mockResolvedValue(undefined)
+    const localFetch = vi.fn()
     const updater = createMobileUpdater({
-      getConfig: () => makeConfig(platform, '1.2.1'),
+      getConfig: () => ({ ...makeConfig(platform), ipaTransfer: true }),
       fetchUpstream: vi.fn().mockResolvedValue(jsonUpstream({
         platform: 'ios', bundleId: 'app.panda.ios', version: '1.2.2', notes: '更新',
         files: { ios: { name: 'Panda-iOS-1.2.2-unsigned.ipa', size: 3000, sha256: SHA_B } },
       }, manifestUrl)),
-      openUrl, sleep: async () => {},
+      openUrl, localFetch,
     })
-    await expect(updater.checkUpdate()).resolves.toMatchObject({ status: 'available', version: '1.2.2' })
+    await expect(updater.checkUpdate()).resolves.toMatchObject({ status: 'available', version: '1.2.2', external: true })
     await expect(updater.downloadUpdate()).resolves.toBe(false)
     expect(openUrl).toHaveBeenCalledWith(UPDATE_ROOT + 'ios/releases/1.2.2/Panda-iOS-1.2.2-unsigned.ipa')
+    expect(localFetch).not.toHaveBeenCalled()
   })
 
-  it('uses the iOS system installer only when a signed OTA manifest is published', async () => {
+  it.each<MobilePlatform>(['ios', 'ipados'])('hands a published OTA manifest to the system installer on %s', async platform => {
     const manifestUrl = UPDATE_ROOT + 'ios/latest.json'
+    const installUrl = 'itms-services://?action=download-manifest&url=' + encodeURIComponent(UPDATE_ROOT + 'ios/releases/1.2.2/manifest.plist')
     const openUrl = vi.fn().mockResolvedValue(undefined)
+    const localFetch = vi.fn()
     const updater = createMobileUpdater({
-      getConfig: () => makeConfig('ios', '1.2.1'),
+      getConfig: () => ({ ...makeConfig(platform), ipaTransfer: true }),
       fetchUpstream: vi.fn().mockResolvedValue(jsonUpstream({
         platform: 'ios', bundleId: 'app.panda.ios', version: '1.2.2', notes: '更新',
         files: { ios: { name: 'Panda-iOS-1.2.2.ipa', size: 3000, sha256: SHA_B, installManifest: 'manifest.plist' } },
       }, manifestUrl)),
-      openUrl, sleep: async () => {},
+      openUrl, localFetch,
     })
-    await updater.checkUpdate()
-    await updater.downloadUpdate()
-    expect(openUrl).toHaveBeenCalledWith(
-      'itms-services://?action=download-manifest&url=' + encodeURIComponent(UPDATE_ROOT + 'ios/releases/1.2.2/manifest.plist'),
-    )
+    await expect(updater.checkUpdate()).resolves.toMatchObject({ status: 'available', external: true, url: installUrl })
+    expect(openUrl).not.toHaveBeenCalled()
+    await expect(updater.downloadUpdate(undefined, 3)).resolves.toBe(false)
+    expect(openUrl).toHaveBeenCalledWith(installUrl)
+    await updater.stopUpdate(true)
+    await updater.installUpdate()
+    expect(openUrl).toHaveBeenLastCalledWith(installUrl)
+    expect(localFetch).not.toHaveBeenCalled()
   })
 
   it('rejects a mismatched manifest and reports network errors', async () => {
