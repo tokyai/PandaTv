@@ -37,6 +37,27 @@
     pointer-events: none;
   }
 
+  .player__quality-suggestion {
+    position: absolute;
+    z-index: 3;
+    top: 32%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    width: max-content;
+    max-width: calc(100% - 16px);
+    padding: 6px 10px;
+    border-radius: 12px;
+    background: rgb(16 18 24 / 0.94);
+    color: white;
+    font-size: 13px;
+    cursor: auto;
+  }
+
   .player__source-notice {
     position: absolute;
     inset: clamp(52px, 16%, 104px) 0 auto;
@@ -635,11 +656,12 @@
     margin-inline: var(--sp-2);
     cursor: pointer;
     touch-action: none;
+    --seek-track-top: 8px;
   }
 
   .seek__track {
     position: absolute;
-    inset: 8px 0 auto;
+    inset: var(--seek-track-top) 0 auto;
     height: 4px;
     overflow: hidden;
     background: rgb(var(--paper-rgb) / 0.2);
@@ -660,7 +682,20 @@
 
   .seek__buffer {
     width: var(--b, 0%);
-    background: rgb(var(--paper-rgb) / 0.26);
+    background: rgb(var(--paper-rgb) / 0.4);
+  }
+
+  /* One endpoint remains readable when a long-video segment is narrower than a pixel. */
+  .seek__buffer-end {
+    position: absolute;
+    top: calc(var(--seek-track-top) - 6px);
+    width: 2px;
+    height: 5px;
+    translate: -1px 0;
+    pointer-events: none;
+    z-index: 2;
+    background: rgb(var(--paper-rgb) / 0.9);
+    border-radius: var(--r-full);
   }
 
   .seek__played {
@@ -701,23 +736,46 @@
   }
 
   .seek__tip {
+    --preview-half: 84px;
     position: absolute;
     bottom: 24px;
-    left: clamp(24px, var(--h, 0%), calc(100% - 24px));
-    display: grid;
-    place-items: center;
-    height: 26px;
-    padding-inline: var(--sp-2);
+    left: 50%;
+    left: clamp(var(--preview-half), var(--h, 0%), calc(100% - var(--preview-half)));
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    width: calc(var(--preview-half) * 2);
+    padding: 4px;
     font-size: var(--fs-12);
     font-variant-numeric: tabular-nums;
-    line-height: 1;
+    line-height: 20px;
+    color: var(--paper-50);
     pointer-events: none;
-    background: var(--c-raised-2);
+    background: rgb(19 21 26 / 94%);
     border-radius: var(--r-sm);
     box-shadow: var(--sh-2);
     opacity: 0;
     translate: -50% 0;
     transition: opacity var(--dur-1);
+  }
+
+  .seek__tip small {
+    margin-left: 6px;
+    font-size: 11px;
+    color: var(--c-text-2);
+  }
+
+  .seek__tip[data-fine] small {
+    color: var(--c-accent);
+  }
+
+  .seek__image:not([hidden]) {
+    display: block;
+    width: 100%;
+    height: auto;
+    background: black;
+    border-radius: 4px;
   }
 
   .seek:hover .seek__tip,

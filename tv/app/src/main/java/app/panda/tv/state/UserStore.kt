@@ -76,7 +76,9 @@ class UserStore(private val file: File, private val cachedListing: ((String) -> 
             requireHealthy()
             val next = reduce(state, action)
             if (next === state) return state
-            saveAtomic(next, if (file.exists()) state else next)
+            // 彻底清除时，恢复备份也只能保留清除后的记录。
+            val keepPrevious = action != StateAction.PurgeHistory && file.exists()
+            saveAtomic(next, if (keepPrevious) state else next)
             state = next
             snapshot = next
             targets = listeners.toList()
@@ -85,7 +87,11 @@ class UserStore(private val file: File, private val cachedListing: ((String) -> 
         return snapshot
     }
 
-    fun exchangeHistory(raw: String?): String {
+    /** 开放模式沿用原有报文上限，配对模式预留封装开销。 */
+    fun exchangeHistory(raw: String?): String = exchangeHistory(raw, paired = false)
+
+    /** 先保留全部观看进度，剩余的空间才用于补齐片名。 */
+    fun exchangeHistory(raw: String?, paired: Boolean): String {
         val known = hashSetOf<String>()
         val snapshot = if (raw == null) get() else {
             require(raw.toByteArray(Charsets.UTF_8).size <= HistoryChannel.MAX_PAYLOAD_BYTES) { "INVALID_INPUT" }
@@ -108,7 +114,9 @@ class UserStore(private val file: File, private val cachedListing: ((String) -> 
         val rows = snapshot.history.filter { it.at <= latest }
         // Reserve every progress row and the array delimiters. Progress contains only ASCII.
         val encoded = rows.map { Json.stringify(it.toRow(null)) }.toMutableList()
-        var remaining = HistoryChannel.MAX_PAYLOAD_BYTES - 2 - (rows.size - 1).coerceAtLeast(0) - encoded.sumOf { it.length }
+        // 与共享端一致，为 Base64 的长度增量及配对报文头预留空间。
+        val limit = if (paired) HistoryChannel.MAX_PAYLOAD_BYTES * 3 / 4 - 256 else HistoryChannel.MAX_PAYLOAD_BYTES
+        var remaining = limit - 2 - (rows.size - 1).coerceAtLeast(0) - encoded.sumOf { it.length }
         check(remaining >= 0) { "SYNC_SIZE" }
         // Prefer recent titles the other device didn't supply. Never trim the stored history.
         for (echo in listOf(false, true)) {
@@ -124,6 +132,7 @@ class UserStore(private val file: File, private val cachedListing: ((String) -> 
                 }
             }
         }
+        check(get().settings.lanHistory)
         return encoded.joinToString(",", "[", "]")
     }
 
@@ -208,6 +217,7 @@ class UserStore(private val file: File, private val cachedListing: ((String) -> 
                 state.copy(history = state.history.filter { it.id != action.id })
             }
             StateAction.ClearHistory -> state.copy(history = emptyList())
+            StateAction.PurgeHistory -> state.copy(history = emptyList(), searches = emptyList())
             is StateAction.MergeHistory -> {
                 require(state.settings.lanHistory && action.entries.size <= 10000)
                 val latest = latestHistoryTime()

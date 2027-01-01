@@ -144,7 +144,7 @@ function query(value: unknown): ChannelQuery {
   return result
 }
 /** What the metadata record says about the work that its card does not carry. */
-function hints(data: DoubanDataSource, itemId: string): WorkHints {
+export function hints(data: DoubanDataSource, itemId: string): WorkHints {
   const record = data.getMetadata(itemId)
   return { single: record?.kind === 'movie', aliases: record?.aliases, totalEpisodes: record?.totalEpisodes }
 }
@@ -265,8 +265,9 @@ async function invokeDataImpl(method: string, args: unknown[], services: Service
     case 'data.hotSearches': return data.hotSearches()
     case 'data.availability': {
       if (args[3] !== undefined && typeof args[3] !== 'boolean') return invalid()
+      if (args[4] !== undefined && args[4] !== 'collection') return invalid()
       const item = await data.subject(id(args[0]))
-      return playback.availability(item, hints(data, item.id), args[1] === undefined ? undefined : number(args[1]), episodeKey(args[2]), args[3])
+      return playback.availability(item, hints(data, item.id), args[1] === undefined ? undefined : number(args[1]), episodeKey(args[2]), args[3], args[4])
     }
     case 'data.playback':
     case 'data.retryPlayback':
@@ -332,6 +333,7 @@ async function invokeDataImpl(method: string, args: unknown[], services: Service
     }
     case 'playback.align': {
       const raw = args[0]
+      if (args[1] !== undefined && args[1] !== 'probe' && args[1] !== 'manual') return invalid()
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return invalid()
       const input = raw as Record<string, unknown>
       if (input.capability !== 'frames' && input.capability !== 'no-frames') return invalid()

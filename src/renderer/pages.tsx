@@ -1,4 +1,4 @@
-import { lazy, memo, startTransition, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { lazy, memo, startTransition, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react'
 import { Switch } from '@base-ui/react/switch'
 import type { ChannelFilters, ChannelQuery, ChannelSort, HistoryEntry, HomeFeed, MediaItem, MediaType, Page, RankBoard, Settings } from '../contract/types'
 import { DEFAULT_DANMU, FULLSCREEN_CLOCK_MODES, SPEEDS } from '../contract/constants'
@@ -14,10 +14,11 @@ import { errorText, useCatalogueRevision, useConfirm, useNotify, useRemote, useU
 import { back, dismissBackLayer, go, useBackHandler, useRoute } from './router'
 import { playbackPreferences } from './playback-preferences'
 import { pageMemory, pageMemoryKey } from './page-memory'
-import { usePagedLibrary } from './library'
+import { collectionCatalogue, collectionStatus, indexCollectionHistory, usePagedLibrary } from './library'
 import { isMobilePlatform, type FormFactor } from './device'
 import { RouteSettings } from './RouteSettings'
 import { LiveManager } from './LiveManager'
+import { PairingSettings, CollectionEditor, OfflineLibrary } from './LibraryTools'
 import { AboutNotices } from './AboutNotices'
 
 const WatchPlayer = memo(lazy(() => import('./Player')))
@@ -795,12 +796,14 @@ function useCatalogueQuery<T>(id: string, load: (userRetry: boolean) => Promise<
   const revision = useCatalogueRevision(id)
   // A refresh publishes its own revision. Only the button press may bypass the cache.
   const retry = useRef(false)
-  const result = useRemote(() => {
+  const result = useRemote(async () => {
     const requested = retry.current
     retry.current = false
-    return load(requested)
+    return { id, catalogue: await load(requested) }
   }, [id, revision], true)
-  return { ...result, reload: () => { retry.current = true; result.reload() } }
+  // 只在同一部作品刷新时保留旧目录，防止快速切换详情时串到另一部收藏。
+  const data = result.data?.id === id ? result.data.catalogue : undefined
+  return { ...result, data, reload: () => { retry.current = true; result.reload() } }
 }
 
 /** Profile and credits load independently. A profile retry should preserve the open work cards. */
@@ -881,9 +884,14 @@ function HistorySync({ setting = false }: { setting?: boolean }) {
   const enabled = !!state.settings.lanHistory
   const sync = window.panda.syncHistory
   if (!sync) return null
+  if (state.settings.privateMode && !setting) return <span>无痕模式已暂停同步</span>
   const run = async () => {
+    if (!enabled && state.settings.pairedOnly) {
+      const paired = await window.panda.pairing?.fingerprint().catch(() => null)
+      if (!paired) return notify('请先在设置中完成设备配对')
+    }
     if (!enabled && !await confirm({
-      title: extra.historyEnable, description: extra.historyPrivacy, confirm: setting ? extra.historyAllow : extra.historyEnableNow,
+      title: extra.historyEnable, description: state.settings.pairedOnly ? '仅与持有相同配对码的设备交换观看进度。' : extra.historyPrivacy, confirm: setting ? extra.historyAllow : extra.historyEnableNow,
     })) return
     setBusy(true)
     try {
@@ -905,25 +913,75 @@ function HistorySync({ setting = false }: { setting?: boolean }) {
   </button>
 }
 
+/** 「我的」各标签共用标题栏，离线页只挂载本机缓存列表。 */
 export const LibraryPage = memo(function LibraryPage({ historyTab, phone }: { historyTab: boolean; phone: boolean }) {
   const route = useRoute()
+  const offlineTab = route.path === '/me/offline'
+  const tabs = [{ value: '/me', label: t.me.favorites }, { value: '/me/history', label: t.me.history }]
+  if (window.panda.offline || offlineTab) tabs.push({ value: '/me/offline', label: '离线缓存' })
+  const current = tabs.find(tab => tab.value === route.path) ?? tabs[0]
   const { state, dispatch } = useUser()
   const confirm = useConfirm()
   const notify = useNotify()
-  const ids = useMemo(() => historyTab ? state.history.map(entry => entry.id) : state.favorites, [historyTab, state.history, state.favorites])
+  const folder = route.query.get('folder') ?? ''
+  const ids = useMemo(() => {
+    if (offlineTab) return []
+    if (historyTab) return state.history.map(entry => entry.id)
+    if (!folder) return state.favorites
+    return state.favorites.filter(id => state.collections?.[id]?.folder === folder)
+  }, [offlineTab, historyTab, state.history, state.favorites, state.collections, folder])
   const clear = async () => {
     if (!await confirm({ title: t.me.clearHistoryTitle, confirm: t.action.clear, danger: true })) return
     try { await dispatch({ type: 'history:clear' }); notify(t.toast.cleared) } catch (error) { notify(errorText(error)) }
   }
-  return <main className="page"><h1 className="sr-only">{historyTab ? t.me.history : t.me.favorites}</h1><header className="page__head"><Tabs variant="title" value={historyTab ? 'history' : 'favorites'} items={[{ value: 'favorites', label: t.me.favorites }, { value: 'history', label: t.me.history }]} onChange={value => go(value === 'history' ? '/me/history' : '/me', { replace: true })} />
-    <div className="page__tools">{historyTab && <HistorySync />}{historyTab && state.history.length > 0 && <button className="text-btn" onClick={() => void clear()}>{t.action.clear}</button>}</div></header>
-    <LibraryResults key={route.key} cacheKey={pageMemoryKey(route.path, route.query)} ids={ids} historyTab={historyTab} history={state.history} phone={phone} />
+  const header = <>
+    <h1 className="sr-only">{current.label}</h1>
+    <header className="page__head">
+      <Tabs variant="title" value={current.value} items={tabs} onChange={path => go(path, { replace: true })} />
+      {historyTab && <div className="page__tools"><HistorySync />
+        {state.history.length > 0 && <button className="text-btn" onClick={() => void clear()}>{t.action.clear}</button>}
+      </div>}
+    </header>
+  </>
+  if (offlineTab) return <main className="page">{header}
+    {window.panda.offline ? <OfflineLibrary /> : <EmptyState icon="download" text="当前设备不支持离线缓存" />}
+  </main>
+
+  const folders = new Set(['想看', '在看', '已看完'])
+  for (const row of Object.values(state.collections ?? {})) if (row.folder) folders.add(row.folder)
+  const updatesOnly = !historyTab && route.query.get('updates') === '1'
+  function filterFavorites(name: string, updates: boolean) {
+    const query = new URLSearchParams()
+    if (name) query.set('folder', name)
+    if (updates) query.set('updates', '1')
+    const search = query.toString()
+    go(route.path + (search ? '?' + search : ''), { replace: true })
+  }
+  function selectFolder(event: MouseEvent<HTMLButtonElement>) {
+    filterFavorites(event.currentTarget.value, updatesOnly)
+  }
+  // 「有更新」只过滤已加载卡片，同一分类共用分页，滚动位置由路由分别记录。
+  const cacheQuery = new URLSearchParams(route.query)
+  cacheQuery.delete('updates')
+  const cacheKey = pageMemoryKey(route.path, cacheQuery)
+  return <main className="page">{header}
+    {!historyTab && state.favorites.length > 0 && <div className="play-options library-folders collection-filters">
+      <button className="collection-filter" aria-pressed={updatesOnly} onClick={() => filterFavorites(folder, !updatesOnly)}>
+        <Icon name={updatesOnly ? 'check' : 'bell'} size="sm" />有更新
+      </button>
+      <button value="" aria-pressed={!folder} onClick={selectFolder}>全部</button>
+      {Array.from(folders).map(name => <button key={name} value={name} aria-pressed={folder === name} onClick={selectFolder}>{name}</button>)}
+    </div>}
+    <LibraryResults phone={phone} key={cacheKey} cacheKey={cacheKey} ids={ids} historyTab={historyTab} updatesOnly={updatesOnly} folder={folder} />
   </main>
 })
 
-function LibraryResults({ ids, historyTab, history, cacheKey, phone }: { ids: string[]; historyTab: boolean; history: HistoryEntry[]; cacheKey: string; phone: boolean }) {
+function LibraryResults({ ids, historyTab, updatesOnly, folder, cacheKey, phone }: {
+  ids: string[]; historyTab: boolean; updatesOnly: boolean; folder: string; cacheKey: string; phone: boolean
+}) {
   const mobile = isMobilePlatform(window.panda?.app.platform)
-  const { dispatch } = useUser()
+  const { state, dispatch } = useUser()
+  const { history, episodeHistory, collections } = state
   const notify = useNotify()
   const removeFavorite = async (id: string) => {
     try { await dispatch({ type: 'favorite:remove', id }); notify(t.toast.unfavorited) }
@@ -945,26 +1003,82 @@ function LibraryResults({ ids, historyTab, history, cacheKey, phone }: { ids: st
     if (target) { target.focus({ preventScroll: true }); retryTarget.current = undefined }
   }, [items])
   useEffect(() => {
-    if (!complete || !result.hasMore || result.loading || result.error || !sentinel.current) return
+    // 筛选后可能整页都没有匹配项，不能让空列表的观察器连续拉完整个片库。
+    if (!complete || updatesOnly || !result.hasMore || result.loading || result.error || !sentinel.current) return
     const observer = new IntersectionObserver(entries => { if (entries.some(entry => entry.isIntersecting ?? entry.intersectionRatio > 0)) more.current() }, { rootMargin: '300px' })
     observer.observe(sentinel.current)
     return () => observer.disconnect()
-  }, [complete, result.hasMore, result.loading, result.error])
+  }, [complete, updatesOnly, result.hasMore, result.loading, result.error])
+  const [query, setQuery] = useState('')
+  const [kind, setKind] = useState('')
+  const [days, setDays] = useState(0)
+  const progress = useMemo(() => {
+    if (!historyTab) return indexCollectionHistory(history, episodeHistory)
+  }, [historyTab, history, episodeHistory])
+  const favorites: ReactNode[] = []
+  if (progress) {
+    for (const item of items) {
+      const saved = collections?.[item.id]
+      const current = collectionCatalogue(item) ?? saved?.latest ?? saved?.baseline
+      const watched = progress.get(item.id)
+      const status = current && collectionStatus(current, saved, watched)
+      if (updatesOnly && !status?.added) continue
+      favorites.push(<div key={item.id} className="collection-card">
+        <MediaCard item={item} />
+        <CollectionEditor item={item} status={status} progress={watched} />
+      </div>)
+    }
+  }
   const positions = useMemo(() => new Map(ids.map((id, index) => [id, index])), [ids])
   const byId = new Map(items.map(item => [item.id, item]))
-  // A state update can remove a row a render before its cached card disappears.
   const shownHistory: HistoryEntry[] = []
-  if (historyTab) for (const item of items) {
-    const index = positions.get(item.id)
-    if (index !== undefined) shownHistory.push(history[index])
+  if (historyTab) {
+    const term = query.trim().toLowerCase()
+    for (const item of items) {
+      // 删除历史时，缓存卡片可能比记录晚一次渲染才消失。
+      const index = positions.get(item.id)
+      if (index === undefined || (kind && item.type !== kind)) continue
+      const entry = history[index]
+      if (days && Date.now() - entry.at > days * 86400000) continue
+      if (item.title.toLowerCase().includes(term)) shownHistory.push(entry)
+    }
+  }
+  let content: ReactNode
+  if (!result.loaded && result.loading) {
+    content = <SkeletonGrid wide={historyTab} />
+  } else if (!ids.length) {
+    const empty = folder && state.favorites.length ? '此分类还没有收藏' : t.me.emptyFavorites
+    content = <EmptyState icon={historyTab ? 'history' : 'bookmark'} text={historyTab ? t.me.emptyHistory : empty} />
+  } else if (historyTab) {
+    const groups: ReactNode[] = []
+    for (const group of groupHistory(shownHistory)) {
+      groups.push(<section className="group" key={group.label}>
+        <h2 className="group__label">{group.label}</h2>
+        <div className="grid grid--wide">{group.items.map(entry => <ContinueCard history={entry} item={byId.get(entry.id)!} key={entry.id} />)}</div>
+      </section>)
+    }
+    content = groups
+  } else if (favorites.length) {
+    content = <div className="grid grid--poster collection-grid">{favorites}</div>
+  } else if (complete && updatesOnly && !result.loading && !result.error && result.items.length) {
+    content = <p className="collection-empty" role="status">
+      {result.hasMore ? '已加载的收藏暂无更新，可继续加载。' : '暂未发现更新。关闭「有更新」后，可在单部作品下检查更新。'}
+    </p>
   }
   const failureText = (code: string) => code === 'NOT_FOUND' ? extra.notFound : code === 'TIMEOUT' ? extra.timeout : code === 'NETWORK' ? t.state.offline : code === 'RATE_LIMITED' ? extra.rateLimited : extra.unavailable
   return <>
-    {!result.loaded && result.loading ? <SkeletonGrid wide={historyTab} /> : items.length ? historyTab ? groupHistory(shownHistory).map(group =>
-      <section className="group" key={group.label}><h2 className="group__label">{group.label}</h2><div className="grid grid--wide">
-        {group.items.map(entry => <ContinueCard history={entry} item={byId.get(entry.id)!} key={entry.id} />)}
-      </div></section>) : <div className="grid grid--poster">{items.map(item => <MediaCard item={item} key={item.id} />)}</div>
-      : !ids.length ? <EmptyState icon={historyTab ? 'history' : 'bookmark'} text={historyTab ? t.me.emptyHistory : t.me.emptyFavorites} /> : null}
+    {historyTab && ids.length > 0 && <div className="play-options library-folders">
+      <input type="search" placeholder="搜索已加载的历史" aria-label="搜索观看历史" value={query} onChange={e => setQuery(e.target.value)} />
+      <select aria-label="观看类型" value={kind} onChange={e => setKind(e.target.value)}>
+        <option value="">全部类型</option><option value="movie">电影</option><option value="tv">电视剧</option>
+        <option value="anime">动漫</option><option value="variety">综艺</option><option value="doc">纪录片</option>
+      </select>
+      <select aria-label="观看时间" value={days} onChange={e => setDays(Number(e.target.value))}>
+        <option value="0">全部时间</option><option value="7">近七天</option><option value="30">近三十天</option>
+      </select>
+    </div>}
+    {historyTab && complete && items.length > 0 && !shownHistory.length && <p>当前没有匹配的记录</p>}
+    {content}
     {result.failures.length > 0 && <section className="setgroup library-failures"><h2 className="setgroup__label">{extra.partialMetadata}</h2>{result.failures.map(failure => {
       const position = positions.get(failure.id)
       if (position === undefined) return null
@@ -981,7 +1095,10 @@ function LibraryResults({ ids, historyTab, history, cacheKey, phone }: { ids: st
       </div>
     })}</section>}
     {Boolean(result.error) && <ErrorState error={result.error} retry={result.more} />}
-    {complete && (result.loaded && result.loading ? <Spinner /> : result.hasMore && !result.error ? <div className="library-more" ref={sentinel}><button className="btn" onClick={result.more}>{extra.loadMore}</button></div> : ids.length > 0 && result.loaded && !result.error && result.failures.length === 0 ? <p className="list-end">{t.channel.end}</p> : null)}
+    {complete && result.loaded && result.loading && <Spinner />}
+    {complete && !result.loading && result.hasMore && !result.error && <div className="library-more" ref={sentinel}><button className="btn" onClick={result.more}>{extra.loadMore}</button></div>}
+    {complete && !result.loading && !result.hasMore && result.loaded && !result.error && !result.failures.length &&
+      (historyTab ? shownHistory.length > 0 : favorites.length > 0) && <p className="list-end">{t.channel.end}</p>}
   </>
 }
 
@@ -1019,6 +1136,33 @@ const PlaybackSettings = memo(function PlaybackSettings({ mobile }: { mobile: bo
         <span>{t.settings.clockModes[fullscreenClock]}</span><Icon name="chevron-down" size="sm" />
       </Choice>
     </div>
+    {mobile && <>
+      <label className="setrow"><span className="setrow__label">全屏系统栏</span>
+        <select className="play-choice" value={state.settings.statusBar ?? 'controls'} onChange={e => change({ statusBar: e.target.value as Settings['statusBar'] })}>
+          <option value="controls">跟随控制栏</option><option value="hidden">始终隐藏</option>
+          <option value="visible">始终显示</option><option value="top">仅显示顶部</option>
+        </select>
+      </label>
+      <label className="setrow"><span className="setrow__label">长按倍速</span>
+        <select className="play-choice" value={state.settings.holdSpeed ?? 2} onChange={e => change({ holdSpeed: e.target.value === '3' ? 3 : 2 })}>
+          <option value="2">2×</option><option value="3">3×</option>
+        </select>
+      </label>
+    </>}
+    <label className="setrow"><span className="setrow__label">系统画中画</span>
+      <select className="play-choice" value={state.settings.pipMode ?? 'manual'} onChange={e => change({ pipMode: e.target.value as Settings['pipMode'] })}>
+        <option value="manual">手动开启</option><option value="auto">自动进入（需系统支持）</option><option value="off">关闭</option>
+      </select>
+    </label>
+    {(['privateMode', 'mobilePreload', 'backgroundAudio'] as const).map(key => {
+      if (key !== 'privateMode' && !mobile) return null
+      const labels = { privateMode: '无痕观看（暂停同步）', mobilePreload: '移动网络预加载下一集', backgroundAudio: '后台播放声音' }
+      const checked = Boolean(state.settings[key])
+      return <div className="setrow" key={key}><span className="setrow__label">{labels[key]}</span>
+        <button type="button" role="switch" className="switch" aria-label={labels[key]} aria-checked={checked}
+          data-checked={dataAttr(checked)} onClick={() => change({ [key]: !checked })}><span className="switch__thumb" /></button>
+      </div>
+    })}
     <RouteSettings />
     <div className="setrow"><span className="setrow__label">电视直播</span><LiveManager /></div>
   </section>
@@ -1029,6 +1173,16 @@ export const SettingsPage = memo(function SettingsPage({ tablet }: { tablet: boo
   const confirm = useConfirm()
   const notify = useNotify()
   const info = useRemote(() => window.panda.app.info(), [])
+  const purge = async () => {
+    const approved = await confirm({
+      title: '清除本机记录和恢复备份？',
+      description: '同时清除观看、分集和搜索记录，保留收藏与离线视频。不会删除其他设备上的记录，之后同步可能重新导入。',
+      confirm: '确认彻底清除', danger: true,
+    })
+    if (!approved) return
+    try { await dispatch({ type: 'history:purge' }); notify(t.toast.cleared) }
+    catch (error) { notify(errorText(error)) }
+  }
   const clear = async (what: 'history' | 'search') => {
     if (!await confirm({ title: what === 'history' ? t.me.clearHistoryTitle : t.settings.clearSearchesTitle, confirm: t.action.clear, danger: true })) return
     try { await dispatch({ type: what === 'history' ? 'history:clear' : 'search:clear' }); notify(t.toast.cleared) } catch (error) { notify(errorText(error)) }
@@ -1041,7 +1195,11 @@ export const SettingsPage = memo(function SettingsPage({ tablet }: { tablet: boo
     <PlaybackSettings mobile={mobile} />
     <section className="setgroup">
       <h2 className="setgroup__label">{mobile && <Icon name="history" size="sm" />}{t.settings.data}</h2>
+      {window.panda.offline && <a className="setrow offline-link" href="#/me/offline">
+        <span className="setrow__label">离线缓存</span><Icon name="chevron-right" size="sm" />
+      </a>}
       <HistorySync setting />
+      {window.panda.pairing && <PairingSettings />}
       <div className="setrow">
         <span className="setrow__label">{mobile ? extra.watchHistory : t.settings.clearHistory}</span>
         <button className="btn btn--sm" aria-label={mobile ? t.settings.clearHistory : undefined} onClick={() => void clear('history')}>{t.action.clear}</button>
@@ -1049,6 +1207,10 @@ export const SettingsPage = memo(function SettingsPage({ tablet }: { tablet: boo
       <div className="setrow">
         <span className="setrow__label">{mobile ? extra.searchHistory : t.settings.clearSearches}</span>
         <button className="btn btn--sm" aria-label={mobile ? t.settings.clearSearches : undefined} onClick={() => void clear('search')}>{t.action.clear}</button>
+      </div>
+      <div className="setrow">
+        <span className="setrow__label">本机观看和搜索记录（含恢复备份）</span>
+        <button className="btn btn--sm" onClick={() => void purge()}>彻底清除</button>
       </div>
     </section>
     <section className="setgroup">

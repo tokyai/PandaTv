@@ -180,6 +180,9 @@ class SettingsScreen(ctx: Context, nav: Navigator) : Screen(ctx, nav) {
                 nav.saveUser(StateAction.UpdateSettings(lanHistory = true)) { syncValues() }
             }
         })
+        // 更换配对前需先停止共享，撤销后仍然保持仅配对模式。
+        val pairLabel = Theme.label(ctx, nav.app.historyPair.label(), sp = 14f, color = Theme.PAPER_70)
+        col.addView(rowShell("可信设备", trailing = pairLabel) { editPair(pairLabel) })
         col.addView(rowShell(Copy.SettingsCopy.CLEAR_HISTORY, trailing = Theme.label(ctx, Copy.Action.CLEAR, sp = 14f, color = Theme.CINNABAR_400, bold = true), danger = true) {
             nav.confirm(Copy.Me.CLEAR_HISTORY_TITLE, Copy.Action.CLEAR, destructive = true) {
                 nav.saveUser(StateAction.ClearHistory) { nav.toast(Copy.Toast.CLEARED) }
@@ -188,6 +191,13 @@ class SettingsScreen(ctx: Context, nav: Navigator) : Screen(ctx, nav) {
         col.addView(rowShell(Copy.SettingsCopy.CLEAR_SEARCHES, trailing = Theme.label(ctx, Copy.Action.CLEAR, sp = 14f, color = Theme.CINNABAR_400, bold = true), danger = true) {
             nav.confirm(Copy.SettingsCopy.CLEAR_SEARCHES_TITLE, Copy.Action.CLEAR, destructive = true) {
                 nav.saveUser(StateAction.ClearSearches) { nav.toast(Copy.Toast.CLEARED) }
+            }
+        })
+        // 普通清空仍保留恢复能力，只有显式确认才覆盖两份快照。
+        col.addView(rowShell("本机观看和搜索记录（含恢复备份）", trailing = Theme.label(ctx, "彻底清除",
+            sp = 14f, color = Theme.CINNABAR_400, bold = true), danger = true) {
+            nav.confirm("清除本机记录及恢复备份？其他设备的记录可能在同步时重新导入。", "彻底清除", destructive = true) {
+                nav.saveUser(StateAction.PurgeHistory) { nav.toast(Copy.Toast.CLEARED) }
             }
         })
 
@@ -237,6 +247,36 @@ class SettingsScreen(ctx: Context, nav: Navigator) : Screen(ctx, nav) {
             nav.openAboutDocument(AboutDocument.SOURCES)
         })
         firstRow.post { firstRow.requestFocus() }
+    }
+
+    // 电视只接收其他设备生成的配对码，避免用遥控器管理额外的账号信息。
+    private fun editPair(label: TextView) {
+        if (nav.app.userStore.get().settings.lanHistory) {
+            nav.toast("请先关闭局域网同步")
+            return
+        }
+        val pair = nav.app.historyPair
+        val input = android.widget.EditText(ctx)
+        input.hint = "请输入另一端生成的 32 位配对码"
+        input.inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+        val dialog = android.app.AlertDialog.Builder(ctx)
+        dialog.setTitle("仅限配对设备")
+        dialog.setView(input)
+        dialog.setPositiveButton("保存配对") { _, _ ->
+            val code = input.text.toString().trim().lowercase()
+            if (code.matches(Regex("[0-9a-f]{32}"))) pair.save(code, true)
+            else nav.toast("配对码无效，设置未更改")
+            label.text = pair.label()
+        }
+        dialog.setNegativeButton("撤销配对") { _, _ ->
+            pair.save(null, true)
+            label.text = pair.label()
+        }
+        dialog.setNeutralButton("恢复开放模式") { _, _ ->
+            pair.save(null, false)
+            label.text = pair.label()
+        }
+        dialog.show()
     }
 
     private fun documentAction() = Theme.label(ctx, Copy.SettingsCopy.VIEW_DOCUMENT, sp = 14f, color = Theme.PAPER_70)

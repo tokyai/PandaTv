@@ -1,6 +1,6 @@
 import './console-pipes'
 import { app, BrowserWindow, dialog, ipcMain, Menu, screen, session, shell, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron'
-import { rm } from 'node:fs/promises'
+import { appendFile, readFile, rm, stat, statfs } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
@@ -20,13 +20,17 @@ import { CombinedPlaybackRoutes } from '../shared/playback-routes'
 import { loadRuleCalibration } from './health/config'
 import { SourceHealthStore } from './health/store'
 import { OffsetCache } from './playback/offset-cache'
-import { UserStore } from './state'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { offlineCache } from '../shared/offline'
+import { historyPairing } from '../shared/paired-history'
+import { atomicWriteAsync, UserStore } from './state'
 import { LanHistory } from './lan-history'
 import { historyExchange } from '../shared/lan-history'
 import { restoreFavoriteListings } from '../shared/user-state'
-import { invokeData, rpc, type Services } from './ipc'
+import { hints, invokeData, rpc, type Services } from './ipc'
 import { checkUpdate, cleanupUpdateCache, downloadUpdate, launchUpdateInstaller, RELEASE_PAGE, updatePartialPath, type UpdateAsset } from './updates'
-import type { DesktopPlatform } from '../shared/api'
+import type { DesktopPlatform, OfflineRequest, OfflineSettings } from '../shared/api'
 
 if (process.env.PANDA_USER_DATA_DIR) app.setPath('userData', resolve(process.env.PANDA_USER_DATA_DIR))
 app.setName('Panda')
@@ -96,10 +100,32 @@ function windowOptions(saved?: Electron.Rectangle) {
   const y = Math.max(workArea.y, Math.min(saved.y, workArea.y + workArea.height - height))
   return { ...size, x, y }
 }
+let beforeMini: { bounds: Electron.Rectangle; maximized: boolean; pinned: boolean; minimum: number[] } | undefined
+function setMini(enabled: boolean) {
+  const win = mainWindow
+  if (!win || enabled === Boolean(beforeMini)) return
+  if (enabled) {
+    if (win.isFullScreen()) throw new Error('请先退出全屏')
+    // Windows 分数缩放下反复读取并回写实际尺寸会逐次放大，沿用保存时校正的边界。
+    const bounds = saveBounds() ?? win.getNormalBounds()
+    beforeMini = { bounds, maximized: win.isMaximized(), pinned: win.isAlwaysOnTop(), minimum: win.getMinimumSize() }
+    const area = screen.getDisplayMatching(bounds).workArea
+    if (beforeMini.maximized) win.unmaximize()
+    win.setMinimumSize(320, 180)
+    win.setBounds({ x: area.x + area.width - 504, y: area.y + area.height - 294, width: 480, height: 270 })
+    win.setAlwaysOnTop(true)
+  } else if (beforeMini) {
+    win.setMinimumSize(beforeMini.minimum[0], beforeMini.minimum[1])
+    win.setBounds(beforeMini.bounds)
+    win.setAlwaysOnTop(beforeMini.pinned)
+    if (beforeMini.maximized) win.maximize()
+    beforeMini = undefined
+  }
+}
 function saveBounds() {
   clearTimeout(boundsTimer)
   boundsTimer = undefined
-  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isFullScreen()) return
+  if (beforeMini || !mainWindow || mainWindow.isDestroyed() || mainWindow.isFullScreen()) return
   const normal = mainWindow.getNormalBounds()
   const previous = savedWindowBounds
   // Windows can round a restored frameless window by one DIP at fractional display scales.
@@ -112,6 +138,7 @@ function saveBounds() {
     renameSync(path + '.tmp', path)
     savedWindowBounds = bounds
   } catch { /* Geometry is optional. User data writes use the error-reporting store. */ }
+  return bounds
 }
 function scheduleSaveBounds() {
   clearTimeout(boundsTimer)
@@ -168,6 +195,24 @@ async function loadRenderer(window: BrowserWindow) {
     if (!contents.isDestroyed()) contents.removeListener('did-finish-load', didFinish)
   }
 }
+async function readOfflineFile(path: string) {
+  try { return await readFile(path, 'utf8') }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
+  }
+}
+
+async function offlineWifi() {
+  // 只查询默认互联网连接的类型。无线网卡存在、网络在线都不能证明流量走 Wi-Fi。
+  if (process.platform !== 'win32' || !process.env.SystemRoot) return false
+  const shell = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  const command = '[Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile().IsWlanConnectionProfile'
+  const result = await promisify(execFile)(shell, ['-NoProfile', '-NonInteractive', '-Command', command],
+    { windowsHide: true, timeout: 3000 })
+  return result.stdout.trim() === 'True'
+}
+
 async function createWindow() {
   const updatesDir = join(app.getPath('userData'), 'updates')
   const startupCleanup = cleanupUpdateCache(updatesDir)
@@ -179,10 +224,39 @@ async function createWindow() {
   } else savedWindowBounds = undefined
   const sourceRules = desktopSourceRules(app.getPath('userData'),
     join(app.getAppPath(), 'resources/play-sources.json'), () => services.playback.refreshDefaultCatalogues())
-  proxy = new MediaProxy({ imageDir: join(app.getPath('userData'), 'images'), onSlowImage: report => console.info('[image]', JSON.stringify(report)), onDiagnostic: (source, result) => {
+  const offlineDir = join(app.getPath('userData'), 'offline')
+  proxy = new MediaProxy({ offlineDir, imageDir: join(app.getPath('userData'), 'images'), onSlowImage: report => console.info('[image]', JSON.stringify(report)), onDiagnostic: (source, result) => {
     if (result.removedSegments || ['safety-limit', 'ad-block-too-long', 'encrypted-implicit-iv', 'unclosed-ad-break'].includes(result.reason)) console.info('[media]', source, JSON.stringify(result))
   } })
   await proxy.start()
+  const offlineIndex = join(offlineDir, 'index.json')
+  const offlineSettings = join(offlineDir, 'settings.json')
+  const offline = offlineCache({
+    wifiSupported: process.platform === 'win32' && Boolean(process.env.SystemRoot),
+    load: () => readOfflineFile(offlineIndex),
+    store: text => atomicWriteAsync(offlineIndex, text),
+    loadSettings: () => readOfflineFile(offlineSettings),
+    storeSettings: text => atomicWriteAsync(offlineSettings, text),
+    status: async (checkWifi, interrupted) => {
+      const stats = await statfs(app.getPath('userData'))
+      const sizes: Record<string, number> = {}
+      for (const key of interrupted ?? []) {
+        try { sizes[key] = (await stat(join(offlineDir, key + '.mp4'))).size }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+        }
+      }
+      return { wifi: checkWifi && await offlineWifi(), freeBytes: stats.bavail * stats.bsize, sizes }
+    },
+    resolve: async ({ workId, episode, episodeKey }, quality, signal) => {
+      const item = await services.data.subject(workId, signal)
+      return services.playback.resolveOffline(item, episode, quality, hints(services.data, workId), signal, episodeKey)
+    },
+    url: key => proxy!.offlineUrl(key),
+    allowed: url => Boolean(proxy!.ownsMedia(url)),
+    append: (key, bytes) => appendFile(join(offlineDir, key + '.mp4'), bytes, { mode: 0o600 }),
+    remove: key => rm(join(offlineDir, key + '.mp4'), { force: true }),
+  })
   const calibration = loadRuleCalibration(join(app.getAppPath(), 'resources/rule-calibration.json'))
   health = calibration
     ? new SourceHealthStore(join(app.getPath('userData'), 'source-health-v1.json'), calibration.health, calibration.budget)
@@ -216,11 +290,19 @@ async function createWindow() {
     return store
   }
   const getUser = () => user ??= openUser(new UserStore(userPath))
+  const pairPath = join(app.getPath('userData'), 'history-pair.json')
+  const pairing = historyPairing(async () => {
+    try { return await readFile(pairPath, 'utf8') }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+      throw error
+    }
+  }, value => atomicWriteAsync(pairPath, value))
   const historyLan = new LanHistory(historyExchange(() => getUser().get(), async action => {
     const next = await getUser().dispatch(action)
     mainWindow?.webContents.send('panda:user', next)
     return next
-  }, id => data!.cachedListing(id)))
+  }, id => data!.cachedListing(id), pairing.read))
   let sharing = false
   const updateSharing = (enabled = false) => {
     if (sharing === enabled) return
@@ -228,7 +310,7 @@ async function createWindow() {
     if (enabled) void historyLan.start().catch(() => { sharing = false })
     else historyLan.stop()
   }
-  try { updateSharing(getUser().get().settings.lanHistory) } catch { /* user recovery is shown by the renderer */ }
+  try { const { settings } = getUser().get(); updateSharing(settings.lanHistory && !settings.privateMode) } catch { /* user recovery is shown by the renderer */ }
   const customRoutes = desktopCustomRoutes(join(app.getPath('userData'), 'custom-routes-v1.json'))
   const drpy = desktopDrpyRoutes(join(app.getPath('userData'), 'drpy-routes-v1.json'))
   const routes = new CombinedPlaybackRoutes(customRoutes, drpy)
@@ -245,6 +327,7 @@ async function createWindow() {
     routes: routeSettings,
     drpy,
     playback: new PlaybackService({ proxy, loadDefaultRules: () => sourceRules.load(), health, routes,
+      playbackLines: () => getUser().playbackLines,
       loadSuggestionRules: () => sourceRules.loadForSuggestions(),
       onSourceFailure: (source, reason, ms) => console.info('[source]', source, reason, ms + 'ms'),
       onCatalogueUpdate: id => mainWindow?.webContents.send('panda:catalogue', id),
@@ -259,7 +342,7 @@ async function createWindow() {
     searchPreview: (request, results) => mainWindow?.webContents.send('panda:search-preview', { request, results }),
     changed: () => {
       const state = getUser().get()
-      updateSharing(state.settings.lanHistory)
+      updateSharing(state.settings.lanHistory && !state.settings.privateMode)
       mainWindow?.webContents.send('panda:user', state)
     },
     recovery: () => UserStore.recovery(userPath),
@@ -300,14 +383,37 @@ async function createWindow() {
   mainWindow.webContents.on('will-navigate', (event, url) => { if (!trustedUrl(url)) event.preventDefault() })
   mainWindow.webContents.on('will-attach-webview', event => event.preventDefault())
   ipcMain.handle('panda:invoke', async (event, method: unknown, args: unknown) => {
-    if (!trusted(event) || typeof method !== 'string' || method.length > 40 || !Array.isArray(args) || args.length > 4) return { ok: false, error: { code: 'INVALID_INPUT', message: extra.invalidInput } }
+    const maxArgs = method === 'data.availability' ? 5 : 4
+    if (!trusted(event) || typeof method !== 'string' || method.length > 40 || !Array.isArray(args) || args.length > maxArgs) {
+      return { ok: false, error: { code: 'INVALID_INPUT', message: extra.invalidInput } }
+    }
     return rpc(async () => {
       switch (method) {
+        case 'offline.list': return offline.list()
+        case 'offline.savePosition': return offline.savePosition(args[0] as string, args[1] as number)
+        case 'offline.settings': return offline.settings()
+        case 'offline.configure': return offline.configure(args[0] as OfflineSettings)
+        case 'offline.enqueue': return offline.enqueue(args[0] as OfflineRequest[])
+        case 'offline.retry': return offline.retry(args[0] as string)
+        case 'offline.save': return offline.save(args[0] as string, args[1] as string)
+        case 'offline.remove': return offline.remove(args[0] as string)
+        case 'offline.cancel': return offline.cancel(args[0] as string | undefined)
+        case 'history.pairId': return pairing.fingerprint()
+        case 'history.replacePair':
+          if (getUser().get().settings.lanHistory) throw new Error('INVALID_INPUT')
+          return pairing.replace(args[0] as string | null)
         case 'history.sync':
-          if (!getUser().get().settings.lanHistory) throw new Error('INVALID_INPUT')
+          if (!getUser().get().settings.lanHistory || getUser().get().settings.privateMode) throw new Error('INVALID_INPUT')
           updateSharing(true)
           return historyLan.sync()
         case 'window.state': return windowState()
+        case 'window.mini':
+          if (typeof args[0] !== 'boolean') throw new Error('INVALID_INPUT')
+          setMini(args[0])
+          return
+        case 'window.onTop':
+          if (typeof args[0] !== 'boolean') throw new Error('INVALID_INPUT')
+          mainWindow!.setAlwaysOnTop(args[0]); return
         case 'window.minimize': mainWindow!.minimize(); return
         case 'window.maximize': mainWindow!.isMaximized() ? mainWindow!.unmaximize() : mainWindow!.maximize(); return
         case 'window.close': setImmediate(() => mainWindow?.close()); return
@@ -416,6 +522,7 @@ async function createWindow() {
     services.danmuStarts?.forEach(controller => controller.abort())
     danmu?.clear()
     danmu = undefined
+    beforeMini = undefined
     mainWindow = undefined
     void proxy?.close()
   })

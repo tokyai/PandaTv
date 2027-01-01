@@ -6,6 +6,7 @@ import { customLines, needsCustomDetail, readCustomCatalogue, readCustomDetail, 
 import { headersForTarget } from '../shared/custom-route-address'
 import { checkRoutePool, enabledSources, isCustomSource, RouteHttpError, routeUrl, type RoutePool } from '../shared/custom-routes'
 import type { PlaybackRouteSource } from '../shared/playback-routes'
+import { firstCatalogue, needsMoreEpisodes, PlaybackLines } from '../shared/playback-lines'
 import { hlsChapters } from '../shared/playback-chapters'
 import { hlsAttributes, hlsFirstByteRange, hlsRangeOffset } from '../shared/hls'
 import { sha256Hex } from '../shared/hash'
@@ -320,7 +321,7 @@ export class MobilePlaybackService {
   private readonly playbacks = new MemoryCache<{ playback: Playback; playlistRevision?: number }>(48, 512 * 1024)
   private readonly playbackFlights = new Map<string, { result: Promise<Playback>; manual: boolean }>()
   private readonly selected = new MemoryCache<{ source: string; line?: string; preference?: string }>(512, 256 * 1024)
-  private readonly confirmedLines = new MemoryCache<string>(256, 128 * 1024)
+  private historyRevision = 0
   private readonly preferred = new MemoryCache<string>(256, 128 * 1024)
   private readonly pendingSelections = new Map<string, {
     id: number; workId: string; sourceKey?: string; lineKey?: string; from?: string; automatic?: boolean
@@ -332,7 +333,8 @@ export class MobilePlaybackService {
   private playlistPublishes = Promise.resolve()
   private readonly registeredAt = new WeakMap<Playback, number>()
 
-  constructor(private readonly douban: MobileDoubanService, private readonly routes: PlaybackRouteSource, private readonly spiders: LocalSpiders | undefined = routes.spiders) {}
+  constructor(private readonly douban: MobileDoubanService, private readonly routes: PlaybackRouteSource,
+    private readonly spiders: LocalSpiders | undefined = routes.spiders, private readonly confirmedLines = new PlaybackLines()) {}
 
   private clearCatalogues() {
     this.catalogues.clear()
@@ -344,11 +346,11 @@ export class MobilePlaybackService {
   private async updateSourcePool(): Promise<RoutePool> {
     const pool = await this.routes.pool()
     checkRoutePool(pool)
-    if (this.poolSignal !== pool.signal) {
+    if (this.poolSignal !== pool.signal || this.historyRevision !== this.confirmedLines.revision) {
       this.poolSignal = pool.signal
+      this.historyRevision = this.confirmedLines.revision
       this.clearCatalogues()
       this.selected.clear()
-      this.confirmedLines.clear()
       this.preferred.clear()
       this.pendingSelections.clear()
     }
@@ -568,14 +570,34 @@ export class MobilePlaybackService {
     }
   }
 
-  private async catalogue(id: string, pool: RoutePool, retry = false): Promise<Catalogue> {
+  private confirmedLine(id: string) {
+    const line = this.confirmedLines.get(id)
+    if (line && !this.playbackState?.health.rankFor(playbackSourceKey(line), id).cooled) return line
+  }
+
+  private async lineCatalogue(id: string, pool: RoutePool, line: string) {
+    const full = this.catalogues.get(id)
+    if (full) return full
+    if (this.catalogueFlights.has(id)) return
+    const source = playbackSourceKey(line)
+    const sources = pool.sources.filter(entry => entry.key === source)
+    const builtInEnabled = !sources.length && pool.builtInEnabled
+    const search = (signal: AbortSignal) => this.catalogue(id, { signal, sources, builtInEnabled }, false, source)
+    const result = await firstCatalogue(pool.signal, BACKUP_PROBE_DELAY_MS, search)
+    checkRoutePool(pool)
+    return result
+  }
+
+  private async catalogue(id: string, pool: RoutePool, retry = false, onlySource?: string): Promise<Catalogue> {
     checkRoutePool(pool)
     if (!pool.builtInEnabled && !pool.sources.length) throw new Error(extra.customRouteNoneEnabled)
-    const cached = this.catalogues.get(id)
+    // 单源命中只给续播与预热使用，不能作为完整选源菜单发布。
+    const cacheKey = onlySource ? id + '|source:' + onlySource : id
+    const cached = this.catalogues.get(cacheKey)
     const staleRules = pool.builtInEnabled && this.sourceRules.usingFallback
     if (cached && (!retry || (cached.items.length && !cached.failed && !cached.complete && !staleRules))) return cached
-    if (retry) this.catalogues.delete(id)
-    const inflight = this.catalogueFlights.get(id)
+    if (retry) this.catalogues.delete(cacheKey)
+    const inflight = this.catalogueFlights.get(cacheKey)
     if (inflight) return inflight
 
     const task = Promise.resolve().then(async (): Promise<Catalogue> => {
@@ -590,7 +612,7 @@ export class MobilePlaybackService {
       const hints: WorkHints = {
         single,
         aliases: meta?.aliases,
-        totalEpisodes: meta?.totalEpisodes,
+        totalEpisodes: meta?.totalEpisodes ?? item.totalEpisodes,
       }
       checkRoutePool(pool)
       const mixed = pool.builtInEnabled && pool.sources.length > 0
@@ -618,7 +640,7 @@ export class MobilePlaybackService {
         // Explicit retry still refreshes a partial result through its failed flag.
         const ttl = entry.complete ? CATALOGUE_TTL : pool.builtInEnabled && this.sourceRules.usingFallback ? 5_000
           : entry.items.length ? CATALOGUE_TTL : entry.failed ? 5_000 : 20_000
-        this.catalogues.set(id, entry, bytes, ttl)
+        this.catalogues.set(cacheKey, entry, bytes, ttl)
       }
       let publish!: (result: CatalogueResult) => void
       const early = new Promise<CatalogueResult>(resolve => { publish = resolve })
@@ -659,7 +681,7 @@ export class MobilePlaybackService {
         }, delay)
       }
       const onAnswer = (items: Candidate[]) => {
-        if (!items.length) return
+        if (onlySource || !items.length) return
         got.push(...items)
         if (first) {
           // Publish new matches in small batches rather than waiting for every
@@ -684,7 +706,7 @@ export class MobilePlaybackService {
         ? new Promise<Catalogue>(resolve => { resolveOfficial = resolve })
         : undefined
       const onOfficialAnswer = (items: Candidate[]) => {
-        if (!items.length) return
+        if (onlySource || !items.length) return
         got.push(...items)
         if (!first) {
           publishEarly()
@@ -711,14 +733,17 @@ export class MobilePlaybackService {
         : Promise.resolve({ items: [], failed: false, issues: [] })
       if (officialSources.length) void official.then(finishOfficial, finishOfficial)
       const custom = this.searchSources(otherSources, EMPTY_SOURCE_RULES, item, hints, pool, onAnswer)
-      const builtIn = defaultRules.then(rules =>
-        this.searchSources(enabledSources(rules.sources).sort(compareSource), rules, item, hints, pool, onAnswer))
+      const builtIn = defaultRules.then(rules => {
+        const defaults = enabledSources(rules.sources).sort(compareSource)
+        const sources = onlySource ? defaults.filter(entry => entry.key === onlySource) : defaults
+        return this.searchSources(sources, rules, item, hints, pool, onAnswer)
+      })
       const complete = Promise.all([builtIn, custom, official]).then(groups => {
         checkRoutePool(pool)
         const items = groups.flatMap(group => group.items)
         if (!items.length) catalogueError = preferredDrpyError(groups.flatMap(group => group.issues)) ?? catalogueError
         return { items: first?.length === items.length ? first : rank(items), single, type: item.type,
-          failed: groups.some(group => group.failed) || Boolean(catalogueError), catalogueError, totalEpisodes: meta?.totalEpisodes }
+          failed: groups.some(group => group.failed) || Boolean(catalogueError), catalogueError, totalEpisodes: hints.totalEpisodes }
       }).finally(() => { clearTimeout(timer); clearTimeout(updateTimer) })
       void complete.catch(() => {})
       const result = await Promise.race([early, complete])
@@ -726,9 +751,9 @@ export class MobilePlaybackService {
       const catalogue: Catalogue = { ...result, ...(first ? { complete } : {}),
         ...(officialReady ? { builtinDrpy: { ready: officialReady, waitUntil: officialWaitUntil } } : {})}
       currentCatalogue = catalogue
-      if (this.catalogueFlights.get(id) === task) {
+      if (this.catalogueFlights.get(cacheKey) === task) {
         remember(catalogue)
-        for (const listener of this.catalogueListeners) listener(id)
+        if (!onlySource) for (const listener of this.catalogueListeners) listener(id)
       }
       if (officialSettled) resolveOfficial?.(updatePublished() ?? currentCatalogue)
       void catalogue.complete?.then(result => {
@@ -740,10 +765,10 @@ export class MobilePlaybackService {
       }, () => { if (this.catalogues.get(id) === currentCatalogue) this.catalogues.delete(id) })
       return catalogue
     }).finally(() => {
-      if (this.catalogueFlights.get(id) === task) this.catalogueFlights.delete(id)
+      if (this.catalogueFlights.get(cacheKey) === task) this.catalogueFlights.delete(cacheKey)
     })
 
-    this.catalogueFlights.set(id, task)
+    this.catalogueFlights.set(cacheKey, task)
     return task
   }
 
@@ -762,11 +787,29 @@ export class MobilePlaybackService {
     } finally { unsubscribe() }
   }
 
-  async availability(id: string, preferredEpisode?: number, episodeKey?: string, userRetry = false): Promise<Availability> {
+  async availability(id: string, preferredEpisode?: number, episodeKey?: string, userRetry = false, mode?: 'collection'): Promise<Availability> {
     const pool = await this.updateSourcePool()
-    const catalogue = await this.catalogue(id, pool, userRetry)
+    if (this.confirmedLines.get(id)) await this.loadState()
+    const line = !mode && !userRetry && (this.preferred.get(id) ?? this.confirmedLine(id))
+    if (line) {
+      const fast = await this.lineCatalogue(id, pool, line)
+      const history = preferredEpisode === undefined ? this.confirmedLines.resume(id) : undefined
+      const episode = preferredEpisode ?? history?.episode
+      const key = episodeKey ?? history?.episodeKey
+      if (fast?.items.length && !fast.complete) {
+        const available = this.catalogueAvailability(fast)
+        if (fast.single || !needsMoreEpisodes(available, fast.totalEpisodes, episode, key)) return available
+      }
+    }
+    const pending = mode === 'collection' && this.catalogues.get(id)?.complete
+    if (mode === 'collection' && userRetry && !pending) this.catalogues.delete(id)
+    const catalogue = await this.catalogue(id, pool, userRetry && !pending)
     checkRoutePool(pool)
     let result: Catalogue = catalogue
+    if (mode === 'collection' && catalogue.complete) {
+      result = await consume(catalogue.complete, pool.signal)
+      checkRoutePool(pool)
+    }
     let available = this.catalogueAvailability(result)
     const incomplete = () => episodeKey ? !available.episodeKeys?.includes(episodeKey)
       : preferredEpisode !== undefined ? episodeToPlay(available, preferredEpisode) !== preferredEpisode
@@ -1301,6 +1344,27 @@ export class MobilePlaybackService {
     return this.selectEpisode(id, episode, { quality, episodeKey })
   }
 
+  /** 缓存沿用手选线路，不创建或接受播放器的切线请求。 */
+  async resolveOffline(id: string, episode: number, quality: Quality, signal: AbortSignal, episodeKey?: string) {
+    const [pool] = await consume(Promise.all([this.updateSourcePool(), this.loadState()]), signal)
+    checkAbort(signal)
+    const from = this.preferred.get(id)
+    const keep = from ? undefined : this.confirmedLine(id)
+    // iOS 15 没有 AbortSignal.any，单独联结取消信号，不能中止播放器的共享线路池。
+    const request = new AbortController()
+    const abort = () => request.abort()
+    signal.addEventListener('abort', abort, { once: true })
+    pool.signal.addEventListener('abort', abort, { once: true })
+    try {
+      checkRoutePool(pool)
+      const local = { ...pool, signal: request.signal }
+      return await consume(this.resolveEpisode(id, episode, { quality, episodeKey, from }, local, keep, pool), request.signal)
+    } finally {
+      signal.removeEventListener('abort', abort)
+      pool.signal.removeEventListener('abort', abort)
+    }
+  }
+
   async retryPlayback(id: string, episode: number, quality: Quality = '1080P', failure?: 'probe' | 'stall'): Promise<Playback> {
     return this.selectEpisode(id, episode, { quality, retry: true, userRetry: true, failure })
   }
@@ -1356,7 +1420,6 @@ export class MobilePlaybackService {
     if (pending?.id !== selectionId || !pending.sourceKey) return false
     this.pendingSelections.delete(key)
     if (pending.from || pending.automatic) {
-      this.confirmedLines.delete(id)
       if (pending.from) this.preferred.set(id, pending.from, jsonBytes([id, pending.from]))
       else this.preferred.delete(id)
       // A prefetch started before this choice must not publish its old winner later.
@@ -1373,21 +1436,27 @@ export class MobilePlaybackService {
 
   async confirmPlayback(id: string, episode: number, line: string, episodeKey?: string) {
     await this.updateSourcePool()
-    if (this.preferred.get(id) || this.selected.get(selectionKey(id, episode, episodeKey))?.line !== line || this.confirmedLines.get(id) === line) return
-    this.confirmedLines.set(id, line, jsonBytes([id, line]))
+    const selected = this.selected.get(selectionKey(id, episode, episodeKey))
+    if (selected?.preference !== this.preferred.get(id) || selected?.line !== line) return
+    const saved = this.confirmedLines.confirm(id, line)
+    if (!saved) return
     for (const [key, proposal] of this.pendingSelections) {
       if (proposal.workId === id && !proposal.from && !proposal.automatic) this.pendingSelections.delete(key)
     }
+    await saved
   }
 
   private resolveCachedEpisode(id: string, episode: number, options: ResolveOptions, pool: RoutePool, preferred?: string): Promise<Playback> {
     const requested = options.from ?? preferred
-    const keep = requested || options.automatic || options.userRetry ? undefined
-      : options.failure && options.failedCandidates ? this.selected.get(selectionKey(id, episode, options.episodeKey))?.line : this.confirmedLines.get(id)
+    let keep: string | undefined
+    if (!requested && !options.automatic && !options.userRetry) {
+      if (options.failure && options.failedCandidates) keep = this.selected.get(selectionKey(id, episode, options.episodeKey))?.line
+      else if (!options.retry) keep = this.confirmedLine(id)
+    }
     const key = JSON.stringify([id, options.episodeKey ?? episode, options.quality, preferred, keep])
     const resolve = () => this.resolveEpisode(id, episode, { ...options, from: requested }, pool, keep)
     const cached = this.playbacks.get(key)
-    const cachedSourceCooled = Boolean(cached?.playback.sourceKey && options.tryCooledLast &&
+    const cachedSourceCooled = Boolean(cached?.playback.sourceKey && !requested &&
       this.playbackState?.health.rankFor(cached.playback.sourceKey, id).cooled)
     if (options.from || options.automatic || options.retry || options.failedCandidates?.length || cachedSourceCooled) {
       this.playbacks.delete(key)
@@ -1423,18 +1492,45 @@ export class MobilePlaybackService {
     return task
   }
 
-  private async resolveEpisode(id: string, episode: number, options: ResolveOptions, pool: RoutePool, keep?: string): Promise<Playback> {
-    let catalogue = await this.catalogue(id, pool, options.userRetry)
-    checkRoutePool(pool)
+  private async resolveEpisode(id: string, episode: number, options: ResolveOptions, pool: RoutePool, keep?: string, cataloguePool = pool): Promise<Playback> {
     const { from, quality } = options
+    const failed = new Set(options.failedCandidates ?? [])
+    const tried = new Set<string>()
+    const loginRequired = new Set<string>()
+    const probe = !from && getNativeConfigSync().token
+    let target: ResolvedOption | undefined
+    let slow: ResolvedOption | undefined
+    let lastError: unknown
+    // 首次卡顿先刷新原记录，避免短窗口直接重连已过期的地址。
+    const renew = options.retry && options.failure === 'stall' && !failed.size
+    if (keep && !renew) {
+      const fast = await this.lineCatalogue(id, cataloguePool, keep)
+      checkRoutePool(pool)
+      const targets = fast ? this.optionsForEpisode(fast, episode, options.episodeKey) : []
+      target = targets.find(opt => matchesPlaybackLine(opt, keep) && !failed.has(opt.candidateId))
+    }
+    if (target) {
+      tried.add(target.candidateId)
+      // 首选线路独占一个短窗口，不订阅增量目录，也不启动官方备用探测。
+      const turn = deadline(pool.signal, BACKUP_PROBE_DELAY_MS)
+      try {
+        const found = probe
+          ? await this.probeStartup([target], quality, pool, turn.signal, id, episode, loginRequired, tried)
+          : await this.playDirect(target, quality, pool, turn.signal, id, episode)
+        if (found) return found
+      } catch (error) {
+        checkRoutePool(pool)
+        if (turn.signal.aborted) slow = target
+        else if (error instanceof EpisodeLoginRequiredError) loginRequired.add(target.source.key)
+        else lastError = error
+      } finally { turn.dispose() }
+    }
+    let catalogue = await this.catalogue(id, cataloguePool, options.userRetry)
+    checkRoutePool(pool)
     // A failed address is excluded below. Other DRPY mirrors still get first refusal.
     const eligibleSource = (source: PlaySource) => options.userRetry || isBuiltinDrpy(source) ||
       !this.playbackState?.health.rankFor(source.key, id).cooled
-    while (keep && catalogue.complete && !catalogue.items.some(item => item.source.key === playbackSourceKey(keep))) {
-      catalogue = await this.nextCatalogue(id, catalogue, pool.signal)
-      checkRoutePool(pool)
-    }
-    if (!from && !keep && catalogue.builtinDrpy && pool.sources.some(source => isBuiltinDrpy(source) && eligibleSource(source))) {
+    if (!from && catalogue.builtinDrpy && pool.sources.some(source => isBuiltinDrpy(source) && eligibleSource(source))) {
       const waitMs = catalogue.builtinDrpy.waitUntil - performance.now()
       if (waitMs > 0) {
         const wait = deadline(pool.signal, waitMs)
@@ -1459,14 +1555,8 @@ export class MobilePlaybackService {
     const episodeKey = options.episodeKey ?? (reference && !numbered ? positionalKeys(reference)[episode - 1] : undefined)
     const forEpisode = (result: CatalogueResult) => this.optionsForEpisode(result, episode, episodeKey, numbered)
       .filter(option => !from || matchesPlaybackLine(option, from))
-    const failed = new Set(options.failedCandidates ?? [])
-    const tried = new Set<string>()
-    // A site can require a session for this episode and still play earlier ones.
-    const loginRequired = new Set<string>()
-    const probe = !from && getNativeConfigSync().token
     const budget = deadline(pool.signal, startupProbeMs(pool.sources))
 
-    let lastError: unknown
     let result: Catalogue = catalogue
     const tryOptions = async (list: ResolvedOption[], allowCooled = false, limitMs?: number) => {
       const untried = (candidates: ResolvedOption[]) => candidates.filter(opt => !tried.has(opt.candidateId) && !loginRequired.has(opt.source.key) &&
@@ -1513,16 +1603,8 @@ export class MobilePlaybackService {
         if (loginRequired.has(opt.source.key)) continue
         tried.add(opt.candidateId)
         const attempt = deadline(budget.signal, candidateProbeMs(opt.source))
-        const started = performance.now()
         try {
-          const prepared = await this.prepareOption(opt, quality, pool, attempt.signal).catch(error => {
-            if (attempt.signal.aborted || !transientFailure(error)) throw error
-            return this.prepareOption(opt, quality, pool, attempt.signal)
-          })
-          const playback = await this.publishOption(prepared, attempt.signal)
-          checkRoutePool(pool)
-          this.recordResult(opt.source.key, true, id, episode, playback, performance.now() - started)
-          return playback
+          return await this.playDirect(opt, quality, pool, attempt.signal, id, episode)
         } catch (error) {
           checkRoutePool(pool)
           if (error instanceof EpisodeLoginRequiredError) {
@@ -1539,22 +1621,22 @@ export class MobilePlaybackService {
       }
     }
 
+    const tryRenewedLine = async (list: ResolvedOption[]) => {
+      const line = this.selected.get(selectionKey(id, episode, options.episodeKey))?.line
+      if (!line || !list.some(option => matchesPlaybackLine(option, line))) return
+      const refreshed = await this.renewRecord(id, result, line, budget.signal)
+      checkRoutePool(pool)
+      if (!refreshed) return
+      const oldIds = new Set(list.map(option => option.candidateId))
+      const renewed = forEpisode(refreshed).filter(option => matchesPlaybackLine(option, line) && !oldIds.has(option.candidateId))
+      if (renewed.length) return tryOptions(renewed, true)
+    }
+
     try {
       let list = forEpisode(result)
-      if (options.retry && options.failure === 'stall' && !failed.size) {
-        const line = this.selected.get(selectionKey(id, episode, options.episodeKey))?.line
-        if (line && list.some(option => matchesPlaybackLine(option, line))) {
-          const refreshed = await this.renewRecord(id, result, line, budget.signal)
-          checkRoutePool(pool)
-          if (refreshed) {
-            const renewed = forEpisode(refreshed).filter(option => matchesPlaybackLine(option, line) &&
-              !list.some(old => old.candidateId === option.candidateId))
-            if (renewed.length) {
-              const reconnected = await tryOptions(renewed, true)
-              if (reconnected) return reconnected
-            }
-          }
-        }
+      if (renew) {
+        const reconnected = await tryRenewedLine(list)
+        if (reconnected) return reconnected
       }
       let continuationFailed = false
       if (keep) {
@@ -1582,6 +1664,12 @@ export class MobilePlaybackService {
         const fallback = recovering || continuationFailed || options.tryCooledLast ? list : list.filter(option => isDrpy(option.source))
         const recovered = await tryOptions(fallback, true)
         if (recovered) return recovered
+        // 超时只撤销独占机会，明确失败或被播放器排除的地址不会放回。
+        if (slow) {
+          tried.delete(slow.candidateId)
+          const final = await tryOptions([slow], true)
+          if (final) return final
+        }
       }
       checkRoutePool(pool)
       if (!tried.size) {
@@ -1606,6 +1694,19 @@ export class MobilePlaybackService {
     } finally {
       budget.dispose()
     }
+  }
+
+  private async playDirect(opt: ResolvedOption, quality: Quality, pool: RoutePool, signal: AbortSignal, id: string, episode: number) {
+    const started = performance.now()
+    const prepared = await this.prepareOption(opt, quality, pool, signal).catch(error => {
+      if (signal.aborted || !transientFailure(error)) throw error
+      return this.prepareOption(opt, quality, pool, signal)
+    })
+    checkAbort(signal)
+    const playback = await this.publishOption(prepared, signal)
+    checkAbort(signal)
+    this.recordResult(opt.source.key, true, id, episode, playback, performance.now() - started)
+    return playback
   }
 
   async align(input: AlignInput, attempt?: 'probe' | 'manual'): Promise<AlignmentResult> {

@@ -223,6 +223,14 @@ export interface HistoryEntry {
 export interface Settings {
   /** This device may exchange viewing history on its local network. Off by default. */
   lanHistory?: boolean
+  pairedOnly?: boolean
+  mobilePreload?: boolean
+  privateMode?: boolean
+  backgroundAudio?: boolean
+  statusBar?: 'controls' | 'hidden' | 'visible' | 'top'
+  pipMode?: 'manual' | 'auto' | 'off'
+  holdSpeed?: 2 | 3
+  loopEpisode?: boolean
   /** 自动播放下一集 */
   autoNext: boolean
   /** 全屏右上角的系统时间，旧版配置默认跟随控件。 */
@@ -252,7 +260,24 @@ export interface Settings {
   danmuBlockWords?: string[]
 }
 
+export type ChapterPreset = { intro: number; outro: number }
+/** 收藏只保留可播集号和稳定期号，不保存片源、播放地址或标题。 */
+export type CollectionEpisodes = { episodes: number; episodeNumbers?: number[]; episodeKeys?: string[] }
+export type CollectionInfo = {
+  folder?: string
+  weekday?: number
+  /** 旧版本只记录了确认时的最大集号。 */
+  count?: number
+  baseline?: CollectionEpisodes
+  /** 仅在已发现的目录与确认时不同时保存。 */
+  latest?: CollectionEpisodes
+}
+
 export interface UserState {
+  /** 仅在本机保留各集的断点，局域网只交换每部作品的最新进度。 */
+  episodeHistory?: HistoryEntry[]
+  chapterPresets?: Record<string, ChapterPreset>
+  collections?: Record<string, CollectionInfo>
   /** 收藏的片子 id，新的在前 */
   favorites: string[]
   favoriteListings: Record<string, CatalogueIdentity>

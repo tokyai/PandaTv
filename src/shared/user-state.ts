@@ -9,7 +9,7 @@ import {
   QUALITIES,
   SPEEDS,
 } from '../contract/constants'
-import type { CatalogueIdentity, HistoryEntry, Settings, UserState } from '../contract/types'
+import type { ChapterPreset, CollectionEpisodes, CollectionInfo, CatalogueIdentity, HistoryEntry, Settings, UserState } from '../contract/types'
 import type { StateAction } from './api'
 import { catalogueIdentity } from './playback-rules'
 
@@ -84,7 +84,13 @@ function settingsPatch(value: unknown): Partial<Settings> {
       result.fullscreenClock = mode
       continue
     }
-    const valid = ['autoNext', 'skipIntro', 'muted', 'danmuEnabled', 'lanHistory'].includes(key)
+    if (key === 'statusBar' || key === 'pipMode' || key === 'holdSpeed') {
+      const choices: unknown[] = key === 'statusBar' ? ['controls', 'hidden', 'visible', 'top'] : ['manual', 'auto', 'off']
+      if (key === 'holdSpeed' ? field !== 2 && field !== 3 : !choices.includes(field)) throw new Error('INVALID_INPUT')
+      result[key] = field
+      continue
+    }
+    const valid = ['autoNext', 'skipIntro', 'muted', 'danmuEnabled', 'lanHistory', 'pairedOnly', 'mobilePreload', 'privateMode', 'backgroundAudio', 'loopEpisode'].includes(key)
       ? typeof field === 'boolean'
       : key === 'volume'
         ? finite(field, 0, 1)
@@ -169,13 +175,89 @@ export async function restoreFavoriteListings(
   if (Object.keys(listings).length) await user.dispatch({ type: 'favorite:restore', listings })
 }
 
+function validPreset(key: string, value: ChapterPreset) {
+  return /^(db-\d{1,16}|vod-[a-f0-9]{24}):[\w.%-]{1,384}$/.test(key) &&
+    value && finite(value.intro, 0, 3600) && finite(value.outro, 0, 3600)
+}
+
+/** 只接收播放接口支持的集号和稳定期号，防止损坏的目录影响整页收藏。 */
+export function validCollectionEpisodes(value: CollectionEpisodes) {
+  if (!value || !Number.isInteger(value.episodes) || !finite(value.episodes, 1, 10000)) return false
+  if (Object.keys(value).some(key => !['episodes', 'episodeNumbers', 'episodeKeys'].includes(key))) return false
+  const { episodes, episodeNumbers, episodeKeys } = value
+  if (episodeNumbers !== undefined) {
+    if (!Array.isArray(episodeNumbers) || episodeNumbers.length > episodes) return false
+    let previous = 0
+    for (const number of episodeNumbers) {
+      if (!Number.isInteger(number) || number <= previous || number > episodes) return false
+      previous = number
+    }
+  }
+  if (episodeKeys !== undefined) {
+    if (!Array.isArray(episodeKeys) || episodeKeys.length !== episodes) return false
+    for (const key of episodeKeys) {
+      if (typeof key !== 'string' || !/^[a-f0-9]{64}$/.test(key)) return false
+    }
+  }
+  return true
+}
+
+function validCollection(value: CollectionInfo) {
+  return value && typeof value === 'object' &&
+    (value.folder === undefined || (typeof value.folder === 'string' && value.folder.length <= 32)) &&
+    (value.count === undefined || (Number.isInteger(value.count) && finite(value.count, 0, 100000))) &&
+    (value.baseline === undefined || validCollectionEpisodes(value.baseline)) &&
+    (value.latest === undefined || validCollectionEpisodes(value.latest)) &&
+    (value.weekday === undefined || (Number.isInteger(value.weekday) && finite(value.weekday, 0, 6)))
+}
+
+/** 稳定期号优先，目录重新排序后仍能找到原来的断点。 */
+export function sameEpisode(a: HistoryEntry, b: Pick<HistoryEntry, 'id' | 'episode' | 'episodeKey'>) {
+  if (a.id !== b.id) return false
+  if (a.episodeKey || b.episodeKey) return a.episodeKey === b.episodeKey
+  return a.episode === b.episode
+}
+
+function localDetails(saved: UserState, favoriteIds: string[]): Partial<UserState> {
+  const details: Partial<UserState> = {}
+  if (Array.isArray(saved.episodeHistory)) {
+    const episodes: HistoryEntry[] = []
+    for (const row of saved.episodeHistory.slice(0, 3000)) {
+      try { episodes.push(validateHistory(row, Number.MAX_SAFE_INTEGER)) }
+      catch { /* 单集数据损坏时保留其他集。 */ }
+    }
+    details.episodeHistory = episodes
+  }
+  if (saved.chapterPresets) {
+    details.chapterPresets = {}
+    for (const [key, value] of Object.entries(saved.chapterPresets).slice(-1000)) {
+      if (validPreset(key, value)) details.chapterPresets[key] = { intro: value.intro, outro: value.outro }
+    }
+  }
+  if (saved.collections) {
+    details.collections = {}
+    const favorites = new Set(favoriteIds)
+    for (const [id, value] of Object.entries(saved.collections)) {
+      if (!favorites.has(id) || !value) continue
+      const { baseline, latest, ...rest } = value
+      const info: CollectionInfo = rest
+      if (!validCollection(info)) continue
+      if (baseline && validCollectionEpisodes(baseline)) info.baseline = baseline
+      if (latest && validCollectionEpisodes(latest)) info.latest = latest
+      details.collections[id] = info
+    }
+  }
+  return details
+}
+
 export function parseUserState(text: string): UserState {
   const saved = JSON.parse(text) as UserState
   if (!saved || !Array.isArray(saved.favorites) || !Array.isArray(saved.history) || !Array.isArray(saved.searches)) {
     throw new Error('STATE_CORRUPT')
   }
   // An invalid legacy row must not make other favorites and progress unreadable.
-  const favorites = saved.favorites.filter(id => typeof id === 'string' && idPattern.test(id))
+  const validFavorites = saved.favorites.filter(id => typeof id === 'string' && idPattern.test(id))
+  const favorites = [...new Set(validFavorites)].slice(0, 10000)
   const latest = new Map<string, HistoryEntry>()
   for (const raw of saved.history) {
     try {
@@ -186,8 +268,11 @@ export function parseUserState(text: string): UserState {
   const history = [...latest.values()].sort((a, b) => b.at - a.at).slice(0, 10000)
   const searches = saved.searches.filter(q => typeof q === 'string' && q.length <= 200).map(q => q.trim()).filter(Boolean)
   const settings = loadSettings(saved.settings)
+  // 无法识别的配对模式需要重新确认，不能按旧版开放模式启动。
+  if (saved.settings && 'pairedOnly' in Object(saved.settings) && typeof saved.settings.pairedOnly !== 'boolean') settings.lanHistory = false
   return withFavoriteListings({
-    favorites: [...new Set(favorites)].slice(0, 10000),
+    ...localDetails(saved, favorites),
+    favorites,
     favoriteListings: {},
     history,
     searches: [...new Set(searches)].slice(0, 8),
@@ -197,7 +282,24 @@ export function parseUserState(text: string): UserState {
 
 export function reduceUser(state: UserState, action: StateAction): UserState {
   if (!action || typeof action !== 'object') throw new Error('INVALID_INPUT')
+  if (state.settings.privateMode && (action.type === 'history:record' || action.type === 'search:add')) return state
   switch (action.type) {
+    case 'chapters': {
+      const { key, value } = action
+      if (!validPreset(key, value)) throw new Error('INVALID_INPUT')
+      const chapterPresets = { ...state.chapterPresets }
+      if (!value.intro && !value.outro) delete chapterPresets[key]
+      else chapterPresets[key] = { intro: value.intro, outro: value.outro }
+      const keys = Object.keys(chapterPresets)
+      if (keys.length > 1000) delete chapterPresets[keys[0]]
+      return { ...state, chapterPresets }
+    }
+    case 'collection': {
+      validId(action.id)
+      if (!state.favorites.includes(action.id) || !validCollection(action.value)) throw new Error('INVALID_INPUT')
+      const value = { ...state.collections?.[action.id], ...action.value }
+      return { ...state, collections: { ...state.collections, [action.id]: value } }
+    }
     case 'favorite':
     case 'favorite:remove': {
       validId(action.id)
@@ -206,12 +308,25 @@ export function reduceUser(state: UserState, action: StateAction): UserState {
       const favoriteListings = { ...state.favoriteListings }
       if (action.type === 'favorite:remove' || exists) {
         delete favoriteListings[action.id]
+        if (state.collections?.[action.id]) {
+          const collections = { ...state.collections }
+          delete collections[action.id]
+          state = { ...state, collections }
+        }
         return { ...state, favorites: state.favorites.filter(id => id !== action.id), favoriteListings }
       }
       const favorites = [action.id, ...state.favorites]
       if (favorites.length > 10000) delete favoriteListings[favorites.pop()!]
       const listing = catalogueIdentity(action.id, action.catalogue) ?? savedListing(state, action.id)
       if (listing) favoriteListings[action.id] = listing
+      if (action.baseline !== undefined) {
+        if (!validCollectionEpisodes(action.baseline)) throw new Error('INVALID_INPUT')
+        const info = { count: action.baseline.episodes, baseline: action.baseline }
+        return { ...state, favorites, favoriteListings, collections: { ...state.collections, [action.id]: info } }
+      }
+      if (action.count && validCollection({ count: action.count })) {
+        return { ...state, favorites, favoriteListings, collections: { ...state.collections, [action.id]: { count: action.count } } }
+      }
       return { ...state, favorites, favoriteListings }
     }
     case 'favorite:restore':
@@ -229,6 +344,12 @@ export function reduceUser(state: UserState, action: StateAction): UserState {
           .sort((a, b) => b.at - a.at)
           .slice(0, 10000),
       }
+      if (action.type === 'history:record' && action.watched) {
+        const watched = validateHistory(action.watched)
+        if (watched.id !== entry.id || watched.at !== entry.at) throw new Error('INVALID_INPUT')
+        const previous = state.episodeHistory ?? []
+        next.episodeHistory = [watched, ...previous.filter(row => !sameEpisode(row, watched))].slice(0, 3000)
+      }
       if (entry.catalogue && !state.favoriteListings[entry.id] && state.favorites.includes(entry.id)) {
         next.favoriteListings = { ...state.favoriteListings, [entry.id]: entry.catalogue }
       }
@@ -237,12 +358,17 @@ export function reduceUser(state: UserState, action: StateAction): UserState {
     case 'history:remove': {
       validId(action.id)
       const history = state.history.filter(h => h.id !== action.id)
-      return history.length === state.history.length ? state : { ...state, history }
+      const episodeHistory = state.episodeHistory?.filter(h => h.id !== action.id)
+      if (history.length === state.history.length && episodeHistory?.length === state.episodeHistory?.length) return state
+      return { ...state, history, episodeHistory }
     }
     case 'history:clear':
-      return state.history.length ? { ...state, history: [] } : state
+      if (!state.history.length && !state.episodeHistory?.length) return state
+      return { ...state, history: [], episodeHistory: [] }
+    case 'history:purge':
+      return { ...state, history: [], episodeHistory: [], searches: [] }
     case 'history:merge': {
-      if (!state.settings.lanHistory || !Array.isArray(action.entries) || action.entries.length > 10000) throw new Error('INVALID_INPUT')
+      if (!state.settings.lanHistory || state.settings.privateMode || Boolean(action.paired) !== Boolean(state.settings.pairedOnly) || !Array.isArray(action.entries) || action.entries.length > 10000) throw new Error('INVALID_INPUT')
       const byId = new Map(state.history.map(entry => [entry.id, entry]))
       const latest = latestHistoryTime()
       let changed = false
@@ -270,6 +396,9 @@ export function reduceUser(state: UserState, action: StateAction): UserState {
       return state.searches.length ? { ...state, searches: [] } : state
     case 'settings': {
       const patch = settingsPatch(action.patch)
+      // 切换协议前必须先关闭监听，避免旧连接跨模式交换记录。
+      if (patch.pairedOnly !== undefined && patch.pairedOnly !== Boolean(state.settings.pairedOnly) &&
+        (state.settings.lanHistory || patch.lanHistory)) throw new Error('SYNC_ACTIVE')
       // Returning the same state skips disk writes and preserves the previous backup.
       const changed = (Object.keys(patch) as (keyof Settings)[]).some(key => {
         const previous = state.settings[key], next = patch[key]

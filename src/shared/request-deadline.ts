@@ -1,3 +1,15 @@
+/** 调用方取消时只退出等待，仍由其他订阅者共享原请求。 */
+export function consume<T>(task: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return task
+  return new Promise(function (resolve, reject) {
+    const clear = () => signal.removeEventListener('abort', abort)
+    const abort = () => { clear(); reject(signal.reason ?? new DOMException('Aborted', 'AbortError')) }
+    signal.addEventListener('abort', abort, { once: true })
+    task.then(value => { clear(); resolve(value) }, error => { clear(); reject(error) })
+    if (signal.aborted) abort()
+  })
+}
+
 export function deadline(parent: AbortSignal | undefined, ms: number) {
   const controller = new AbortController()
   const abort = () => controller.abort()

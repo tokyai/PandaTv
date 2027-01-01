@@ -9,7 +9,7 @@ import type { Settings } from './types'
 export const QUALITIES = ['4K', '1080P', '720P', '480P'] as const
 
 /** 倍速 */
-export const SPEEDS = [0.75, 1, 1.25, 1.5, 2] as const
+export const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3] as const
 
 /** 弹幕显示区域选项 */
 export const DANMU_AREAS = [0.25, 0.5, 0.75, 1] as const
@@ -75,8 +75,6 @@ export const TOAST_ACTION_MS = 4000
 
 // ───────────────────────── 播放 ─────────────────────────
 
-/** 进度超过这个比例算看完 */
-export const FINISHED_RATIO = 0.95
 /** 鼠标静止多久后隐藏控件 */
 export const PLAYER_IDLE_MS = 2500
 /** 距离结束还有多少秒时出现「即将播放」 */

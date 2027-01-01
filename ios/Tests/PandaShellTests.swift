@@ -113,6 +113,63 @@ final class PandaShellTests: XCTestCase {
     XCTAssertEqual(try send("verify").1.statusCode, 204)
   }
 
+  func testOfflineStatusRequiresSession() throws {
+    // 只有当前会话可读，网络状态由系统路径决定。
+    let url = try XCTUnwrap(URL(string: "\(server.origin)/__panda/offline-status"))
+    var request = URLRequest(url: url)
+    XCTAssertEqual(try syncRequest(request).1.statusCode, 401)
+    request.setValue(testKey, forHTTPHeaderField: "X-Panda-Token")
+    let (data, response) = try syncRequest(request)
+    XCTAssertEqual(response.statusCode, 200)
+    let status = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    XCTAssertNotNil(status["wifi"] as? Bool)
+    XCTAssertNotNil(status["freeBytes"] as? NSNumber)
+  }
+
+  func testOfflineFileRequiresSessionAndSupportsByteRanges() throws {
+    // 在临时私有目录中验证鉴权、追加和删除。
+    let name = String(repeating: "a", count: 32) + ".mp4"
+    let url = try XCTUnwrap(URL(string: "\(server.origin)/__panda/offline/\(testKey)/\(name)"))
+    var write = URLRequest(url: url)
+    write.httpMethod = "PUT"
+    write.httpBody = Data("abc".utf8)
+    XCTAssertEqual(try syncRequest(write).1.statusCode, 401)
+    write.setValue(testKey, forHTTPHeaderField: "X-Panda-Token")
+    XCTAssertEqual(try syncRequest(write).1.statusCode, 204)
+    write.httpBody = Data("def".utf8)
+    XCTAssertEqual(try syncRequest(write).1.statusCode, 204)
+
+    // 中断任务的占用以私有目录里已经落盘的字节为准。
+    let sizesURL = try XCTUnwrap(URL(string: "\(server.origin)/__panda/offline-status?sizes=1"))
+    var status = URLRequest(url: sizesURL)
+    status.setValue(testKey, forHTTPHeaderField: "X-Panda-Token")
+    let (body, _) = try syncRequest(status)
+    let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+    let sizes = try XCTUnwrap(fields["sizes"] as? [String: Int])
+    XCTAssertEqual(sizes[String(repeating: "a", count: 32)], 6)
+
+    // HEAD 只返回长度，播放器拖动时只读取指定区间。
+    var read = URLRequest(url: url)
+    read.httpMethod = "HEAD"
+    let (empty, head) = try syncRequest(read)
+    XCTAssertTrue(empty.isEmpty)
+    XCTAssertEqual(head.value(forHTTPHeaderField: "Content-Length"), "6")
+    read.httpMethod = "GET"
+    read.setValue("bytes=2-4", forHTTPHeaderField: "Range")
+    let (data, partial) = try syncRequest(read)
+    XCTAssertEqual(partial.statusCode, 206)
+    XCTAssertEqual(partial.value(forHTTPHeaderField: "Content-Range"), "bytes 2-4/6")
+    XCTAssertEqual(data, Data("cde".utf8))
+    read.setValue("bytes=-2", forHTTPHeaderField: "Range")
+    XCTAssertEqual(try syncRequest(read).0, Data("ef".utf8))
+    read.setValue("bytes=6-", forHTTPHeaderField: "Range")
+    XCTAssertEqual(try syncRequest(read).1.statusCode, 416)
+    write.httpMethod = "DELETE"
+    write.httpBody = nil
+    XCTAssertEqual(try syncRequest(write).1.statusCode, 204)
+    XCTAssertEqual(try syncRequest(URLRequest(url: url)).1.statusCode, 404)
+  }
+
   func testConfigAndStaticServing() throws {
     let configURL = URL(string: "\(server.origin)/__panda/config.json")!
     let (data, resp) = try syncRequest(URLRequest(url: configURL))

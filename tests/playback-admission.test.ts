@@ -8,6 +8,8 @@ import type { MediaItem } from '../src/contract/types'
 import { extra } from '../src/copy.extra'
 import { MediaProxy } from '../src/main/playback/proxy'
 import { PlaybackService } from '../src/main/playback/service'
+import { UserStore } from '../src/main/state'
+import { PlaybackLines } from '../src/shared/playback-lines'
 import { loadSourceRules } from '../scripts/local-source-rules'
 import type { SourceRules } from '../src/shared/playback-rules'
 import { RemoteSourceRules } from '../src/shared/source-rules'
@@ -206,6 +208,175 @@ describe('desktop live manifest reloads', () => {
 })
 
 describe('source admission and selection ownership', () => {
+  it('cancels offline resolution immediately without cancelling a shared desktop catalogue', async function () {
+    catalogue(serial)
+    const respond = transport.getText.getMockImplementation()!
+    let release!: () => void, started!: () => void
+    const blocked = new Promise<void>(resolve => { release = resolve })
+    const requested = new Promise<void>(resolve => { started = resolve })
+    transport.getText.mockImplementation(async (url: string) => {
+      started()
+      await blocked
+      return respond(url)
+    })
+    const client = await service(['a'])
+    const controller = new AbortController()
+    const offline = client.resolveOffline(serial, 1, '1080P', {}, controller.signal)
+    await requested
+    const playing = client.availability(serial)
+    try {
+      controller.abort()
+      await expect(offline).rejects.toMatchObject({ name: 'AbortError' })
+    } finally { release() }
+    expect(await playing).toEqual({ episodes: 3 })
+    expect(transport.getText).toHaveBeenCalledTimes(1)
+    expect(transport.openPublic).not.toHaveBeenCalled()
+  })
+
+  it('resolves an offline episode without publishing a winner or invalidating a pending manual switch', async () => {
+    catalogue(serial)
+    transport.openPublic.mockImplementation(async url => response(url))
+    const client = await service(['a', 'b'])
+    await client.resolve(serial, 1, '1080P', false, {}, 'a')
+    const pending = await client.resolve(serial, 1, '1080P', false, {}, 'b', undefined, true)
+    const signal = new AbortController().signal
+    const same = await client.resolveOffline(serial, 1, '1080P', {}, signal)
+    const next = await client.resolveOffline(serial, 2, '1080P', {}, signal)
+    expect(same.sourceKey).toBe('a')
+    expect(next.sourceKey).toBe('a')
+    expect(await client.sources(serial, 1)).toMatchObject({ current: 'a', manual: true })
+    expect((await client.sources(serial, 2)).current).toBeUndefined()
+    expect(client.acceptSwitch(serial.id, 1, pending.selectionId!)).toBe(true)
+    expect((await client.sources(serial, 1)).current).toBe('b')
+  })
+
+  it.each(['history-first', 'frame-first', 'overlap'])('only requests the decoded line after restart, including detail and next episode (%s)', async order => {
+    catalogue(serial)
+    transport.openPublic.mockImplementation(async url => response(url))
+    const dir = mkdtempSync(join(tmpdir(), 'panda-lines-'))
+    healthDirs.push(dir)
+    const file = join(dir, 'user.json')
+    const store = new UserStore(file)
+    const client = await service(['a', 'b'], { playbackLines: () => store.playbackLines })
+    const entry = { id: serial.id, episode: 1, at: Date.now(), position: 10, duration: 30 }
+    const first = await client.resolve(serial, 1, undefined, false, {}, 'b')
+    const record = () => store.dispatch({ type: 'history:record', entry })
+    if (order === 'history-first') await record()
+    expect(store.playbackLines.get(serial.id)).toBeUndefined()
+    const writing = order === 'overlap' ? record() : undefined
+    if (writing) void store.flush()
+    await client.confirmPlayback(serial.id, 1, first.lineKey!)
+    await writing
+    if (order === 'frame-first') await record()
+    await store.flush()
+    const restored = new UserStore(file)
+    expect(restored.get().history).toEqual([entry])
+    expect(JSON.stringify(restored.get())).not.toContain(first.lineKey)
+    expect(readFileSync(file, 'utf8')).not.toContain('https://')
+    transport.getText.mockClear()
+    transport.openPublic.mockClear()
+    const resumed = await service(['a', 'b'], { playbackLines: () => restored.playbackLines })
+    expect(await resumed.availability(serial)).toEqual({ episodes: 3 })
+    const [warm, playing] = await Promise.all([resumed.resolve(serial, 1), resumed.resolve(serial, 1)])
+    expect(warm.lineKey).toBe(first.lineKey)
+    expect(playing.lineKey).toBe(first.lineKey)
+    expect((await resumed.resolve(serial, 2)).lineKey).toBe(first.lineKey)
+    const prepared = await resumed.resolve(serial, 2, undefined, false, {}, undefined, undefined, true, { tryCooledLast: true })
+    expect(resumed.acceptSwitch(serial.id, 2, prepared.selectionId!)).toBe(true)
+    expect(transport.getText.mock.calls.map(([url]) => new URL(url).hostname)).toEqual(['b.catalog.example.org'])
+    expect(transport.openPublic.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(['/episode-1.mp4', '/episode-2.mp4'])
+    expect(transport.openPublic.mock.calls.every(([url]) => new URL(url).hostname === 'b.media.example.org')).toBe(true)
+    expect((await resumed.sources(serial, 2)).list).toHaveLength(2)
+    const proposed = await resumed.resolve(serial, 2, undefined, false, {}, 'a', undefined, true)
+    await resumed.confirmPlayback(serial.id, 2, proposed.lineKey!)
+    expect(restored.playbackLines.get(serial.id)).toBe(first.lineKey)
+    expect(resumed.acceptSwitch(serial.id, 2, proposed.selectionId!)).toBe(true)
+    await restored.dispatch({ type: 'settings', patch: { privateMode: true } })
+    await resumed.confirmPlayback(serial.id, 2, proposed.lineKey!)
+    expect(restored.playbackLines.get(serial.id)).toBeUndefined()
+    await restored.dispatch({ type: 'settings', patch: { privateMode: false } })
+    expect(new UserStore(file).playbackLines.get(serial.id)).toBe(first.lineKey)
+    await restored.dispatch({ type: 'history:purge' })
+    expect(new UserStore(file).playbackLines.get(serial.id)).toBeUndefined()
+    expect(readFileSync(file + '.bak', 'utf8')).not.toContain(first.lineKey)
+  })
+
+  it.each(['slow', 'unavailable', 'short', 'unknown-end', 'gap'])('expands an incomplete decoded catalogue and does not wait twice (%s)', async mode => {
+    catalogue(serial)
+    const lines = new PlaybackLines()
+    const initial = await service(['a'], { playbackLines: () => lines })
+    transport.openPublic.mockImplementation(async url => response(url))
+    const first = await initial.resolve(serial, 1)
+    await initial.confirmPlayback(serial.id, 1, first.lineKey!)
+    const searches: string[] = []
+    transport.getText.mockImplementation(async raw => {
+      const url = new URL(raw)
+      const source = url.hostname.split('.')[0]!
+      searches.push(source)
+      let numbers = [1, 2, 3]
+      if (source === 'a') {
+        if (mode === 'slow') await delay(450)
+        if (mode === 'unavailable') throw Error('offline')
+        numbers = mode === 'gap' ? [1, 3] : [1, 2]
+      }
+      const entries = numbers.map(i => `第${i}集$https://${source}.media.example.org/episode-${i}.mp4`)
+      const row = { vod_id: 1, vod_name: serial.title, vod_year: 2023, type_name: '电视剧',
+        vod_play_from: 'mp4', vod_play_url: entries.join('#') }
+      return { url, text: JSON.stringify({ list: [row] }) }
+    })
+    const client = await service(['a', 'b'], { playbackLines: () => lines })
+    const hints = mode === 'unknown-end' ? {} : { totalEpisodes: 3 }
+    const item = mode === 'unknown-end' ? { ...serial, episodes: undefined } : serial
+    vi.useFakeTimers()
+    try {
+      const catalogue = client.availability(item, hints, mode === 'unknown-end' ? 2 : 1)
+      await vi.advanceTimersByTimeAsync(90)
+      if (mode === 'slow') expect(searches).toEqual(['a'])
+      await vi.advanceTimersByTimeAsync(40)
+      expect(await catalogue).toEqual({ episodes: 3 })
+      const start = Date.now()
+      const playing = client.resolve(item, mode === 'gap' ? 2 : 3, undefined, false, hints)
+      await vi.advanceTimersByTimeAsync(10)
+      expect((await playing).sourceKey).toBe('b')
+      expect(Date.now() - start).toBeLessThan(100)
+      expect(searches.filter(key => key === 'b')).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(600)
+    } finally { vi.useRealTimers() }
+  })
+
+  it.each(['slow-only', 'slow', 'broken', 'excluded', 'cooled'])('reserves only a timed-out confirmed address for last (%s)', async mode => {
+    catalogue(serial)
+    const lines = new PlaybackLines()
+    const keys = mode === 'slow-only' ? ['a'] : ['a', 'b']
+    const archive = health()
+    const initial = await service(keys, { playbackLines: () => lines })
+    transport.openPublic.mockImplementation(async url => response(url))
+    const first = await initial.resolve(serial, 1, undefined, false, {}, 'a')
+    await initial.confirmPlayback(serial.id, 1, first.lineKey!)
+    const client = await service(keys, { playbackLines: () => lines, health: archive })
+    if (mode === 'cooled') archive.recordFailure('a', 'probe', serial.id, 1)
+    const attempts: string[] = []
+    transport.openPublic.mockImplementation(async url => {
+      const source = new URL(url).hostname.split('.')[0]!
+      attempts.push(source)
+      if (source === 'a' && mode.startsWith('slow')) await delay(180)
+      return response(url, mp4, 'video/mp4', source === 'a' && mode === 'broken' ? 404 : 200)
+    })
+    vi.useFakeTimers()
+    try {
+      const excluded = mode === 'excluded'
+      const pending = client.resolve(serial, excluded ? 1 : 2, undefined, excluded, {}, undefined,
+        excluded ? 'stall' : undefined, false, excluded ? { failedCandidates: [first.candidateId!] } : {})
+      await vi.advanceTimersByTimeAsync(90)
+      if (mode.startsWith('slow')) expect(attempts).toEqual(['a'])
+      await vi.advanceTimersByTimeAsync(350)
+      expect((await pending).sourceKey).toBe(mode === 'slow-only' ? 'a' : 'b')
+      if (mode === 'slow-only') expect(attempts).toEqual(['a', 'a'])
+      else if (excluded || mode === 'cooled') expect(attempts).toEqual(['b'])
+      else expect(attempts).toEqual(['a', 'b'])
+    } finally { vi.useRealTimers() }
+  })
+
   it('keeps the actual variety issue for danmu when the episode grid mixes counters and parts', async () => {
     const labels = ['第1期', '第2期上', '第2期下', '第3期']
     transport.getText.mockImplementation(async (raw: string) => ({
@@ -465,6 +636,42 @@ describe('source admission and selection ownership', () => {
       releaseThirdParty()
       await pending.catch(() => {})
     }
+  })
+
+  it('refreshes successful desktop collection catalogues and waits for late missing episodes without slowing ordinary reads', async function () {
+    const client = await service(['a', 'b'])
+    let phase = 'cached'
+    let release!: () => void
+    let searching!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const started = new Promise<void>(resolve => { searching = resolve })
+    transport.getText.mockImplementation(async function (raw: string) {
+      const url = new URL(raw)
+      const slow = url.hostname.startsWith('b.')
+      if (slow && phase === 'failed') throw new Error('unavailable')
+      if (slow && phase === 'refresh') { searching(); await gate }
+      const numbers = slow && phase === 'refresh' ? [2, 4] : [1, 3]
+      const entries = numbers.map(number => `第${number}集$https://media.example.org/${number}.mp4`)
+      const row = { vod_id: 1, vod_name: serial.title, vod_year: '2023', type_name: '电视剧', vod_play_from: 'mp4', vod_play_url: entries.join('#') }
+      return { url, text: JSON.stringify({ pagecount: 1, list: [row] }) }
+    })
+    const collection = (refresh: boolean) => client.availability(serial, {}, undefined, undefined, refresh, 'collection')
+    expect(await collection(false)).toEqual({ episodes: 3, episodeNumbers: [1, 3] })
+    phase = 'refresh'
+    const checked = vi.fn()
+    const pending = collection(true).then(checked)
+    try {
+      await started
+      expect(await client.availability(serial)).toEqual({ episodes: 3, episodeNumbers: [1, 3] })
+      expect(checked).not.toHaveBeenCalled()
+    } finally { release() }
+    await pending
+    expect(checked).toHaveBeenCalledWith({ episodes: 4 })
+    transport.getText.mockClear()
+    expect(await collection(false)).toEqual({ episodes: 4 })
+    expect(transport.getText).not.toHaveBeenCalled()
+    phase = 'failed'
+    expect(await collection(true)).toEqual({ episodes: 3, episodeNumbers: [1, 3] })
   })
 
   it('publishes a confirmed episode count while another third-party catalogue is still slow', async () => {

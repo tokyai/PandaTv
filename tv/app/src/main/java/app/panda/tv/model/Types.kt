@@ -248,6 +248,7 @@ sealed class StateAction {
     data class RecordHistory(val entry: HistoryEntry) : StateAction()
     data class RemoveHistory(val id: String) : StateAction()
     object ClearHistory : StateAction()
+    object PurgeHistory : StateAction()
     data class MergeHistory(val entries: List<HistoryEntry>) : StateAction()
     data class AddSearch(val query: String) : StateAction()
     object ClearSearches : StateAction()
@@ -275,7 +276,6 @@ object Constants {
     const val SUGGEST_MAX = 8
     const val RECENT_SEARCH_MAX = 8
     const val HOT_SEARCH_MAX = 10
-    const val FINISHED_RATIO = 0.95
     const val PLAYER_IDLE_MS = 3500L
     const val UPNEXT_SECONDS = 10
     const val SEEK_STEP_SECONDS = 10

@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs'
 import type { MediaItem } from '../src/contract/types'
 import { extra } from '../src/copy.extra'
 import { SOURCE_RULES_URL } from '../src/shared/source-rules'
+import { PlaybackLines } from '../src/shared/playback-lines'
+import { mobileUserStore } from '../src/mobile/user-store'
 import { CustomRoutes, parseDrpyRoute, type CustomSource } from '../src/shared/custom-routes'
 import { EpisodeLoginRequiredError, type LocalSpiders } from '../src/shared/local-spiders'
 import type { CloudDriveProvider } from '../src/shared/cloud-drives'
@@ -13,8 +15,8 @@ const mocks = vi.hoisted(() => ({
   proxyMediaUrl: vi.fn((url: string) => `http://127.0.0.1/media?u=${encodeURIComponent(url)}`),
   createMediaProxy: vi.fn((_referer: string, _headers: Record<string, string>) => mocks.proxyMediaUrl),
   registerPlaylist: vi.fn(async (content: string) => `http://127.0.0.1/pl/${content.length}.m3u8`),
-  storageRead: vi.fn(async () => null),
-  storageWrite: vi.fn(async () => {}),
+  storageRead: vi.fn(async (_key: string): Promise<string | null> => null),
+  storageWrite: vi.fn(async (_key: string, _value: string) => {}),
 }))
 
 vi.mock('../src/mobile/native-bridge', () => ({
@@ -30,8 +32,8 @@ import { MobilePlaybackService } from '../src/mobile/playback'
 
 const calibration = readFileSync('resources/rule-calibration.json', 'utf8')
 const services: MobilePlaybackService[] = []
-function trackService(douban: never, routes: CustomRoutes) {
-  const service = new MobilePlaybackService(douban, routes)
+function trackService(douban: never, routes: CustomRoutes, lines?: PlaybackLines) {
+  const service = new MobilePlaybackService(douban, routes, routes.spiders, lines)
   services.push(service)
   return service
 }
@@ -66,10 +68,10 @@ const show: MediaItem = {
   genres: ['剧情'],
 }
 
-function makeService(aliases: string[] = [], item: MediaItem = show) {
+function makeService(aliases: string[] = [], item: MediaItem = show, lines?: PlaybackLines) {
   const douban = {
     subject: vi.fn(async () => item),
-    getMetadata: vi.fn(() => ({ aliases })),
+    getMetadata: vi.fn(() => ({ aliases, totalEpisodes: item.totalEpisodes })),
   }
   const signal = new AbortController().signal
   const routes = {
@@ -79,7 +81,18 @@ function makeService(aliases: string[] = [], item: MediaItem = show) {
       signal,
     })),
   } as unknown as CustomRoutes
-  return trackService(douban as never, routes)
+  return trackService(douban as never, routes, lines)
+}
+
+function numberedCatalogue(requests: string[], counts = { mixed: 3, num: 3 }) {
+  mocks.proxyFetch.mockImplementation(async (url: string) => {
+    if (url === SOURCE_RULES_URL) return { status: 200, url, text: rulesManifest }
+    const key = url.includes('mixed.example') ? 'mixed' : 'num'
+    requests.push(key)
+    const entries: string[] = []
+    for (let i = 1; i <= counts[key]; i++) entries.push(`第${i}集$https://${key}.media.example.org/${i}.mp4`)
+    return vodResponse(url, entries)
+  })
 }
 
 function vodResponse(url: string, entries: string[]) {
@@ -163,6 +176,8 @@ describe('MobilePlaybackService regressions', () => {
   })
   afterEach(async () => {
     await Promise.all(services.splice(0).map(service => service.close()))
+    mocks.storageRead.mockReset()
+    mocks.storageWrite.mockReset()
     vi.unstubAllGlobals()
     vi.restoreAllMocks()
   })
@@ -185,6 +200,159 @@ describe('MobilePlaybackService regressions', () => {
     await expect(service.availability(show.id, 2, undefined, true)).resolves.toEqual({ episodes: 2 })
     stubFetch(async () => new Response(mp4Bytes))
     expect((await service.playback(show.id, 2)).url).toContain('2.mp4')
+  })
+
+  it('keeps per-episode progress, chapter presets and collection details isolated in mobile snapshots', async () => {
+    const files = new Map<string, string>()
+    mocks.storageRead.mockImplementation(async key => files.get(key) ?? null)
+    mocks.storageWrite.mockImplementation(async (key, value) => { files.set(key, value) })
+    const { user } = mobileUserStore()
+    const id = show.id
+    const key = id + ':1'
+    const entry = { id, episode: 1, at: Date.now(), position: 10, duration: 30 }
+    const baseline = { episodes: 3, episodeNumbers: [1, 3] }
+    const preset = { intro: 4, outro: 5 }
+    await user.dispatch({ type: 'favorite', id, baseline })
+    await user.dispatch({ type: 'chapters', key, value: preset })
+    await user.dispatch({ type: 'history:record', entry, watched: entry })
+    const settings = { fullscreenClock: 'always', pairedOnly: true, mobilePreload: true } as const
+    const copy = await user.dispatch({ type: 'settings', patch: settings })
+
+    copy.episodeHistory![0].position = 0
+    copy.chapterPresets![key].intro = 0
+    copy.collections![id].baseline!.episodeNumbers!.pop()
+    const expected = { settings, episodeHistory: [entry], chapterPresets: { [key]: preset }, collections: { [id]: { baseline } } }
+    expect(await user.get()).toMatchObject(expected)
+    expect(await mobileUserStore().user.get()).toMatchObject(expected)
+    await user.dispatch({ type: 'history:clear' })
+    expect(await user.get()).toMatchObject({ history: [], episodeHistory: [], favorites: [id] })
+  })
+
+  it.each(['history-first', 'frame-first', 'overlap'])('persists only the decoded local line and reuses it after restart (%s)', async order => {
+    const data = new Map<string, string>()
+    mocks.storageRead.mockImplementation(async key => data.get(key) ?? null)
+    mocks.storageWrite.mockImplementation(async (key, value) => { data.set(key, value) })
+    const catalogues: string[] = []
+    const media: string[] = []
+    numberedCatalogue(catalogues)
+    stubFetch(async url => {
+      if (url === './resources/play-sources.json') return new Response(rulesManifest)
+      media.push(decodeURIComponent(url))
+      return new Response(mp4Bytes)
+    })
+    const user = mobileUserStore()
+    await user.get()
+    const client = makeService([], show, user.playbackLines)
+    const first = await client.playbackFrom(show.id, 1, 'num')
+    const entry = { id: show.id, episode: 1, at: Date.now(), position: 10, duration: 30 }
+    const record = () => user.dispatch({ type: 'history:record', entry })
+    if (order === 'history-first') await record()
+    expect(user.playbackLines.get(show.id)).toBeUndefined()
+    const writing = order === 'overlap' ? record() : undefined
+    await client.confirmPlayback(show.id, 1, first.lineKey!)
+    await writing
+    if (order === 'frame-first') await record()
+    expect(data.get('user-state')).not.toContain('https://')
+    const restarted = mobileUserStore()
+    const state = await restarted.get()
+    expect(state.history).toEqual([entry])
+    expect(JSON.stringify(state)).not.toContain(first.lineKey)
+    const service = makeService([], show, restarted.playbackLines)
+    catalogues.length = 0
+    expect(await service.availability(show.id)).toEqual({ episodes: 3 })
+    const [warm, current] = await Promise.all([service.playback(show.id, 1), service.playback(show.id, 1)])
+    expect(warm.lineKey).toBe(first.lineKey)
+    expect(current.lineKey).toBe(first.lineKey)
+    expect((await service.playback(show.id, 2)).lineKey).toBe(first.lineKey)
+    expect((await service.prepareSwitch(show.id, 2, { quality: '1080P', tryCooledLast: true })).lineKey).toBe(first.lineKey)
+    expect(catalogues).toEqual(['num'])
+    expect(media).toHaveLength(2)
+    expect(media[0]).toContain('num.media.example.org/1.mp4')
+    expect(media[1]).toContain('num.media.example.org/2.mp4')
+    expect((await service.sources(show.id, 1)).list).toHaveLength(2)
+    await restarted.dispatch({ type: 'settings', patch: { privateMode: true } })
+    const hidden = await service.playbackFrom(show.id, 1, 'mixed')
+    await service.confirmPlayback(show.id, 1, hidden.lineKey!)
+    expect(restarted.playbackLines.get(show.id)).toBeUndefined()
+    await restarted.dispatch({ type: 'settings', patch: { privateMode: false } })
+    expect(restarted.playbackLines.get(show.id)).toBe(first.lineKey)
+    await restarted.dispatch({ type: 'history:remove', id: show.id })
+    expect(restarted.playbackLines.get(show.id)).toBeUndefined()
+    expect(data.get('user-state')).not.toContain(first.lineKey)
+    await restarted.dispatch({ type: 'history:purge' })
+    expect(data.get('user-state-backup')).not.toContain(first.lineKey)
+  })
+
+  it.each(['slow', 'unavailable', 'short', 'unknown-end', 'gap'])('uses the full catalogue for missing episodes without another exclusive wait (%s)', async mode => {
+    const searches: string[] = []
+    numberedCatalogue(searches)
+    const lines = new PlaybackLines()
+    const firstService = makeService([], show, lines)
+    const first = await firstService.playbackFrom(show.id, 1, 'num')
+    await firstService.confirmPlayback(show.id, 1, first.lineKey!)
+    searches.length = 0
+    mocks.proxyFetch.mockImplementation(async (url: string) => {
+      if (url === SOURCE_RULES_URL) return { status: 200, url, text: rulesManifest }
+      const source = url.includes('num.example') ? 'num' : 'mixed'
+      searches.push(source)
+      let numbers = [1, 2, 3]
+      if (source === 'num') {
+        if (mode === 'slow') await new Promise(resolve => setTimeout(resolve, 7000))
+        if (mode === 'unavailable') throw Error('offline')
+        numbers = mode === 'gap' ? [1, 3] : [1, 2]
+      }
+      return vodResponse(url, numbers.map(i => `第${i}集$https://${source}.media.example.org/${i}.mp4`))
+    })
+    stubFetch(async url => url === './resources/play-sources.json' ? new Response(rulesManifest) : new Response(mp4Bytes))
+    const item = mode === 'unknown-end' ? show : { ...show, totalEpisodes: 3 }
+    const client = makeService([], item, lines)
+    vi.useFakeTimers()
+    try {
+      const catalogue = client.availability(show.id, mode === 'unknown-end' ? 2 : 1)
+      await vi.advanceTimersByTimeAsync(2900)
+      if (mode === 'slow') expect(searches).toEqual(['num'])
+      await vi.advanceTimersByTimeAsync(500)
+      expect(await catalogue).toEqual({ episodes: 3 })
+      const playing = client.playback(show.id, mode === 'gap' ? 2 : 3)
+      await vi.advanceTimersByTimeAsync(10)
+      expect((await playing).sourceKey).toBe('mixed')
+      expect(searches.filter(key => key === 'mixed')).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(7500)
+    } finally { vi.useRealTimers() }
+  })
+
+  it.each(['slow-only', 'slow', 'broken', 'missing', 'excluded'])('releases the decoded line for fallback without losing a slow sole source (%s)', async mode => {
+    const catalogues: string[] = []
+    const counts = { mixed: mode === 'slow-only' ? 0 : 3, num: mode === 'missing' ? 1 : 3 }
+    numberedCatalogue(catalogues, counts)
+    const lines = new PlaybackLines()
+    const initial = makeService([], show, lines)
+    const first = await initial.playbackFrom(show.id, 1, 'num')
+    await initial.confirmPlayback(show.id, 1, first.lineKey!)
+    const attempts: string[] = []
+    stubFetch(async url => {
+      if (url === './resources/play-sources.json') return new Response(rulesManifest)
+      const key = url.includes('num.media') ? 'num' : 'mixed'
+      attempts.push(key)
+      if (key === 'num' && mode.startsWith('slow')) await new Promise(resolve => setTimeout(resolve, 3500))
+      if (key === 'num' && mode === 'broken') return new Response(null, { status: 404 })
+      return new Response(mp4Bytes)
+    })
+    const service = makeService([], { ...show, totalEpisodes: 3 }, lines)
+    vi.useFakeTimers()
+    try {
+      if (mode === 'missing') expect(await service.availability(show.id, 2)).toEqual({ episodes: 3 })
+      const pending = mode === 'excluded'
+        ? service.prepareSwitch(show.id, 1, { quality: '1080P', retry: true, failure: 'stall', failedCandidates: [first.candidateId!] })
+        : service.playback(show.id, 2)
+      await vi.advanceTimersByTimeAsync(2900)
+      if (mode.startsWith('slow')) expect(attempts).toEqual(['num'])
+      await vi.advanceTimersByTimeAsync(4100)
+      expect((await pending).sourceKey).toBe(mode === 'slow-only' ? 'num' : 'mixed')
+      if (mode === 'slow-only') expect(attempts).toEqual(['num', 'num'])
+      else if (mode === 'missing' || mode === 'excluded') expect(attempts).toEqual(['mixed'])
+      else expect(attempts).toEqual(['num', 'mixed'])
+    } finally { vi.useRealTimers() }
   })
 
   it.each([false, true])('plays a partial catalogue when a failed detail appears before the valid record: %s', async failedFirst => {
@@ -897,6 +1065,52 @@ describe('MobilePlaybackService regressions', () => {
     }
   })
 
+  it('cancels offline resolution immediately without cancelling a shared mobile catalogue', async function () {
+    let started!: () => void, release!: () => void
+    const requested = new Promise<void>(resolve => { started = resolve })
+    const blocked = new Promise<void>(resolve => { release = resolve })
+    mocks.proxyFetch.mockImplementation(async (url: string) => {
+      if (url === SOURCE_RULES_URL) return { status: 200, url, text: rulesManifest }
+      started()
+      await blocked
+      return { status: 200, url, text: JSON.stringify({ list: [{
+        vod_id: 1, vod_name: show.title, vod_year: show.year, type_name: '电视剧', vod_play_from: 'main',
+        vod_play_url: '第1集$https://media.example.org/1.mp4#第2集$https://media.example.org/2.mp4',
+      }] }) }
+    })
+    const service = makeService()
+    const controller = new AbortController()
+    const offline = service.resolveOffline(show.id, 1, '1080P', controller.signal)
+    await requested
+    const playing = service.availability(show.id)
+    try {
+      controller.abort()
+      await expect(offline).rejects.toMatchObject({ name: 'AbortError' })
+    } finally { release() }
+    expect(await playing).toEqual({ episodes: 2 })
+    expect(mocks.createMediaProxy).not.toHaveBeenCalled()
+  })
+
+  it('keeps the selected mobile line and the pending manual switch independent of offline resolution', async () => {
+    mocks.proxyFetch.mockImplementation(async (url: string) => {
+      if (url === SOURCE_RULES_URL) return { status: 200, url, text: rulesManifest }
+      return { status: 200, url, text: JSON.stringify({ list: [{
+        vod_id: 1, vod_name: show.title, vod_year: show.year, type_name: '电视剧', vod_play_from: 'main',
+        vod_play_url: '第1集$https://media.example.org/1.mp4#第2集$https://media.example.org/2.mp4',
+      }] }) }
+    })
+    const service = makeService()
+    await service.playbackFrom(show.id, 1, 'mixed')
+    const pending = await service.prepareSwitch(show.id, 1, { quality: '1080P', from: 'num' })
+    const signal = new AbortController().signal
+    expect((await service.resolveOffline(show.id, 1, '1080P', signal)).sourceKey).toBe('mixed')
+    expect((await service.resolveOffline(show.id, 2, '1080P', signal)).sourceKey).toBe('mixed')
+    expect(await service.sources(show.id, 1)).toMatchObject({ current: 'mixed', manual: true })
+    expect((await service.sources(show.id, 2)).current).toBeUndefined()
+    expect(await service.acceptSwitch(show.id, 1, pending.selectionId)).toBe(true)
+    expect((await service.sources(show.id, 1)).current).toBe('num')
+  })
+
   it('keeps direct flags and stations visible even when they share a media address', async () => {
     mocks.proxyFetch.mockImplementation(async (url: string) => {
       if (url === SOURCE_RULES_URL) return { status: 200, url, text: rulesManifest }
@@ -1543,6 +1757,40 @@ describe('MobilePlaybackService regressions', () => {
       await vi.advanceTimersByTimeAsync(600)
       expect((await pending).list.map(source => source.key).sort()).toEqual(['mixed', 'num'])
     } finally { vi.useRealTimers() }
+  })
+
+  it('refreshes successful mobile collection catalogues and waits for late missing episodes without slowing ordinary reads', async function () {
+    const client = makeService()
+    let phase = 'cached'
+    let release!: () => void
+    let searching!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const started = new Promise<void>(resolve => { searching = resolve })
+    mocks.proxyFetch.mockImplementation(async function (url: string) {
+      if (url === SOURCE_RULES_URL) return { status: 200, url, text: rulesManifest }
+      const slow = url.includes('num.example')
+      if (slow && phase === 'failed') throw new Error('unavailable')
+      if (slow && phase === 'refresh') { searching(); await gate }
+      const numbers = slow && phase === 'refresh' ? [2, 4] : [1, 3]
+      return vodResponse(url, numbers.map(number => `第${number}集$https://media.example.org/${number}.mp4`))
+    })
+    const collection = (refresh: boolean) => client.availability(show.id, undefined, undefined, refresh, 'collection')
+    expect(await collection(false)).toEqual({ episodes: 3, episodeNumbers: [1, 3] })
+    phase = 'refresh'
+    const checked = vi.fn()
+    const pending = collection(true).then(checked)
+    try {
+      await started
+      expect(await client.availability(show.id)).toEqual({ episodes: 3, episodeNumbers: [1, 3] })
+      expect(checked).not.toHaveBeenCalled()
+    } finally { release() }
+    await pending
+    expect(checked).toHaveBeenCalledWith({ episodes: 4 })
+    mocks.proxyFetch.mockClear()
+    expect(await collection(false)).toEqual({ episodes: 4 })
+    expect(mocks.proxyFetch).not.toHaveBeenCalled()
+    phase = 'failed'
+    expect(await collection(true)).toEqual({ episodes: 3, episodeNumbers: [1, 3] })
   })
 
   it('starts a verified fallback without waiting for an unrelated slow catalogue and adds late episodes', async () => {

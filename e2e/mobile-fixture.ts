@@ -106,13 +106,17 @@ export async function mobileFixture(page: Page, platform: 'android' | 'ios' | 'i
     // WebKit can route same-origin blob URLs here. The browser owns their data.
     if (url.protocol === 'blob:') return route.continue()
     const path = url.pathname
-    // Only the fullscreen action needs to reach the real Android shell.
-    if (device && path === '/__panda/native/fullscreen' && request.method() === 'POST') {
+    // Rotation and system bar visibility are separate requests to the QA shell.
+    const displayAction = path === '/__panda/native/fullscreen' || path === '/__panda/native/presentation'
+    if (device && displayAction && request.method() === 'POST') {
       return route.continue({ headers: { ...request.headers(), 'x-panda-token': device.token } })
     }
     if (path === '/resources/play-sources.json' && failures.bundledManifest) return route.fulfill({ status: 404 })
     if (path === '/__panda/config.json') {
       return route.fulfill({ json: { platform, origin, version: '1.2.5', ...device, token: 'test-token' } })
+    }
+    if (!native && path === '/__panda/offline-status') {
+      return route.fulfill({ json: { wifi: true, freeBytes: 10 * 1024 ** 3 } })
     }
     if (path.startsWith('/__panda/storage/')) {
       const key = decodeURIComponent(path.substring('/__panda/storage/'.length))
@@ -141,6 +145,11 @@ export async function mobileFixture(page: Page, platform: 'android' | 'ios' | 'i
         if (!payload.publicOnly || payload.followRedirects !== false) return route.fulfill({ status: 403 })
         if (failures.sourceManifest) return route.fulfill({ status: 503 })
         return route.fulfill({ json: { version: bundledRules.version + 1, verifiedAt: '2026-11-24', maxDropRatio: 0.15, foreignBlockMaxSeconds: 60, sources } })
+      }
+      // 启动版本清单属于应用更新，仍由 requests 记录。仅排除这两个精确地址。
+      if (upstream.href === 'https://104.233.232.238:8443/apex-app/pandatv/android/latest.json' ||
+          upstream.href === 'https://104.233.232.238:8443/apex-app/pandatv/ios/latest.json') {
+        return route.fulfill({ status: 404 })
       }
       contentRequests.push(upstream.host)
       if (upstream.hostname === 'top.baidu.com') {

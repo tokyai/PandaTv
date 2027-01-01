@@ -1,9 +1,90 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import type { MediaItem } from '../contract/types'
-import type { LibraryFailure, LibraryPage } from '../shared/api'
+import { isFinished, playableEpisodes } from '../contract/rules'
+import type { CollectionEpisodes, CollectionInfo, HistoryEntry, MediaItem } from '../contract/types'
+import type { Availability, LibraryFailure, LibraryPage } from '../shared/api'
+import { validCollectionEpisodes } from '../shared/user-state'
 import { pageMemory } from './page-memory'
 
 let nextRequest = 0
+
+/** 只提取已发现的可播目录。资料库的预计总集数不能用来生成播放链接。 */
+export function collectionCatalogue(item: Availability): CollectionEpisodes | undefined {
+  if (!item.episodes) return
+  const catalogue = { episodes: item.episodes, episodeNumbers: item.episodeNumbers, episodeKeys: item.episodeKeys }
+  if (validCollectionEpisodes(catalogue)) return catalogue
+}
+
+function sameCatalogue(left: CollectionEpisodes | undefined, right: CollectionEpisodes) {
+  if (!left || left.episodes !== right.episodes) return false
+  if (left.episodeNumbers?.length !== right.episodeNumbers?.length) return false
+  if (left.episodeKeys?.length !== right.episodeKeys?.length) return false
+  if (left.episodeNumbers?.some((value, index) => value !== right.episodeNumbers?.[index])) return false
+  return !left.episodeKeys?.some((key, index) => key !== right.episodeKeys?.[index])
+}
+
+/** 确认仅更新收藏的比较基准，保留分类和两种观看记录。 */
+export function confirmCollection(current: CollectionEpisodes): CollectionInfo {
+  return { count: current.episodes, baseline: current, latest: undefined }
+}
+
+/** 首次读到目录时补全旧收藏。旧最大集号仍有未确认的变化时保留它。 */
+export function observeCollection(saved: CollectionInfo | undefined, current: CollectionEpisodes): CollectionInfo | undefined {
+  if (sameCatalogue(saved?.latest ?? saved?.baseline, current)) return
+  if (!saved || (!saved.baseline && (saved.count === undefined || saved.count === current.episodes))) {
+    return confirmCollection(current)
+  }
+  if (sameCatalogue(saved.baseline, current)) return { latest: undefined }
+  return { latest: current }
+}
+
+type EpisodeProgress = Map<number | string, HistoryEntry>
+
+/** 每次历史变化只建一次索引。自动指向下一集的零时长记录不能覆盖已有进度。 */
+export function indexCollectionHistory(history: HistoryEntry[], episodeHistory: HistoryEntry[] = []) {
+  const byWork = new Map<string, EpisodeProgress>()
+  for (const row of [...episodeHistory, ...history]) {
+    if (!row.duration) continue
+    let progress = byWork.get(row.id)
+    if (!progress) {
+      progress = new Map()
+      byWork.set(row.id, progress)
+    }
+    const key = row.episodeKey ?? row.episode
+    const previous = progress.get(key)
+    if (!previous || previous.at < row.at) progress.set(key, row)
+  }
+  return byWork
+}
+
+export type CollectionStatus = {
+  current: CollectionEpisodes
+  added: number
+  unwatched: number
+  first?: { number: number; key?: string; resume: boolean }
+}
+
+/** 比较可播集合而非最大集号差值。旧目录缺少稳定期号时只认超出旧集号的新增。 */
+export function collectionStatus(current: CollectionEpisodes, saved?: CollectionInfo, progress?: EpisodeProgress): CollectionStatus {
+  const baseline = saved?.baseline
+  const compareIdentities = baseline && Boolean(baseline.episodeKeys) === Boolean(current.episodeKeys)
+  const known = new Set<number | string>()
+  if (compareIdentities) {
+    for (const number of playableEpisodes(baseline)) known.add(baseline.episodeKeys?.[number - 1] ?? number)
+  }
+  const count = baseline?.episodes ?? saved?.count ?? current.episodes
+  const status: CollectionStatus = { current, added: 0, unwatched: 0 }
+  for (const number of playableEpisodes(current)) {
+    const key = current.episodeKeys?.[number - 1]
+    const identity = key ?? number
+    const added = compareIdentities ? !known.has(identity) : number > count
+    if (added) status.added++
+    const row = progress?.get(identity)
+    if (row && isFinished(row)) continue
+    status.unwatched++
+    if (!status.first) status.first = { number, key, resume: Boolean(row?.position) }
+  }
+  return status
+}
 
 /** Read cached rows first, then enrich small groups; only requested pages issue network reads. */
 export function usePagedLibrary(ids: string[], cacheKey: string, recovered: string[] = []) {

@@ -1,4 +1,4 @@
-import type { CatalogueIdentity, DataSource, HistoryEntry, HomeFeed, MediaItem, Page, Person, Playback, Quality, Settings, UserState } from '../contract/types'
+import type { ChapterPreset, CollectionInfo, CatalogueIdentity, DataSource, HistoryEntry, HomeFeed, MediaItem, Page, Person, Playback, Quality, Settings, UserState } from '../contract/types'
 import type { AlignInput, AlignmentResult, SourceHealthSnapshot } from './rules/types'
 import type { ResolvedAlignmentConfig, ResolvedBudgetConfig, ResolvedBufferConfig } from './rules/config'
 import type { DanmuCandidateSummary, DanmuFetchResult, DanmuPlatform, DanmuTuple } from '../main/danmu/types'
@@ -36,14 +36,17 @@ export type PersonInfo = { id: string; name: string; photo?: string }
 export type PlaySources = { current?: string; manual?: boolean; list: { key: string; name: string }[] }
 export type WindowState = { maximized: boolean; fullscreen: boolean; fullscreenLocked?: boolean }
 export type StateAction =
-  | { type: 'favorite'; id: string; catalogue?: CatalogueIdentity }
+  | { type: 'favorite'; id: string; count?: number; baseline?: CollectionInfo['baseline']; catalogue?: CatalogueIdentity }
   | { type: 'favorite:remove'; id: string }
   | { type: 'favorite:restore'; listings: Record<string, CatalogueIdentity> }
-  | { type: 'history:record'; entry: HistoryEntry }
+  | { type: 'history:record'; entry: HistoryEntry; watched?: HistoryEntry }
+  | { type: 'chapters'; key: string; value: ChapterPreset }
+  | { type: 'collection'; id: string; value: CollectionInfo }
   | { type: 'history:remove'; id: string }
   | { type: 'history:restore'; entry: HistoryEntry }
   | { type: 'history:clear' }
-  | { type: 'history:merge'; entries: HistoryEntry[] }
+  | { type: 'history:purge' }
+  | { type: 'history:merge'; paired?: boolean; entries: HistoryEntry[] }
   | { type: 'search:add'; query: string }
   | { type: 'search:clear' }
   | { type: 'settings'; patch: Partial<Settings> }
@@ -76,8 +79,57 @@ export type MobileCast = {
   stop(id: string): Promise<void>
 }
 
+export interface OfflineEpisode {
+  title: string
+  workId: string
+  workTitle: string
+  episode: number
+  episodeKey?: string
+}
+/** 当前集可以复用已授权的本机地址，其余集在出队时解析。地址只在内存中使用。 */
+export interface OfflineRequest extends OfflineEpisode {
+  url?: string
+  quality?: Quality
+}
+export interface OfflineSettings {
+  limitGiB: number
+  wifiOnly: boolean
+  /** 仅由当前运行环境提供，不随用户设置写入磁盘。 */
+  wifiSupported?: boolean
+}
+export type OfflineFailure = 'wifi' | 'space' | 'size' | 'format' | 'source' | 'storage'
+export interface OfflineItem extends Partial<OfflineEpisode> {
+  key: string
+  title: string
+  bytes: number
+  complete: boolean
+  /** 已完成文件的本机续播秒数，旧缓存和已看完的文件没有此字段。 */
+  position?: number
+  active?: boolean
+  queued?: boolean
+  failure?: OfflineFailure
+  url?: string
+}
+
 export interface PandaBridge {
   live: import('./live').LiveApi
+  offline?: {
+    list(): Promise<OfflineItem[]>
+    /** 仅更新已有完整缓存，传 0 清除断点。 */
+    savePosition(key: string, position: number): Promise<void>
+    settings(): Promise<OfflineSettings>
+    configure(settings: OfflineSettings): Promise<void>
+    /** 用户已逐集确认。返回实际新增数，重复项跳过，超出条数限制时整批不入队。 */
+    enqueue(items: OfflineRequest[]): Promise<number | 'full'>
+    retry(key: string): Promise<void>
+    save(title: string, url: string): Promise<'saved' | 'cancelled'>
+    remove(key: string): Promise<void>
+    cancel(key?: string): Promise<void>
+  }
+  pairing?: {
+    fingerprint(): Promise<string | null>
+    replace(code: string | null): Promise<void>
+  }
   syncHistory?(): Promise<{ synced: number; failed: number }>
   cast?: MobileCast
   routes: CustomRoutesApi
@@ -94,7 +146,8 @@ export interface PandaBridge {
     person(id: string): Promise<PersonInfo>
     /** Everything the person worked on, best rated first, a page at a time. */
     personWorks(id: string, cursor?: string): Promise<Page<MediaItem>>
-    availability(id: string, preferredEpisode?: number, episodeKey?: string, userRetry?: boolean): Promise<Availability>
+    /** 收藏判断须等待所有线路合并；主动检查还要刷新已成功的目录。 */
+    availability(id: string, preferredEpisode?: number, episodeKey?: string, userRetry?: boolean, mode?: 'collection'): Promise<Availability>
     retryPlayback(id: string, episode: number, quality?: Quality, failure?: 'probe' | 'stall'): Promise<Playback>
     /** Which sources carry the episode; the player offers them when there is more than one. */
     sources(id: string, episode: number, episodeKey?: string): Promise<PlaySources>
@@ -136,6 +189,10 @@ export interface PandaBridge {
     rotatePlayerInPage?: boolean
     animatePlayerRotation?: boolean
     fullscreen(value: boolean): Promise<void>
+    setPresentation?(state: { playing: boolean; status: boolean; navigation: boolean; autoPip: boolean; brightness: number }): Promise<void>
+    enterPip?(): Promise<void>
+    setMini?(enabled: boolean): Promise<void>
+    setOnTop?(enabled: boolean): Promise<void>
     setFullscreenLocked?(locked: boolean): Promise<void>
     getState(): Promise<WindowState>
     subscribe(listener: (state: WindowState) => void): () => void

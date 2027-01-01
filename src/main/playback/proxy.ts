@@ -1,3 +1,6 @@
+import { createReadStream } from 'node:fs'
+import { stat } from 'node:fs/promises'
+import { join } from 'node:path'
 import { createServer, type Server, type ServerResponse } from 'node:http'
 import { randomBytes } from 'node:crypto'
 import { Transform } from 'node:stream'
@@ -15,6 +18,7 @@ const mediaKey = (url: string, scope?: string) => scope ? `${scope}\n${url}` : u
 
 interface Capability { url: string; kind: 'image' | 'media' | 'mp4'; source?: PlaySource; headerOrigin?: string; rules?: SourceRules; preserveTimeline: boolean; usedAt: number; live?: 'media' | 'manifest' }
 export interface ProxyOptions {
+  offlineDir?: string
   rules?: SourceRules
   onDiagnostic?: (source: string, result: Omit<FilterResult, 'text'>) => void
   /** Told about artwork that failed or took more than three seconds, with what each attempt cost. */
@@ -148,6 +152,36 @@ const IMAGE_ATTEMPTS = [[1500, 2500, 6000], [2500, 5000, 9000], [5000, 8000, 150
 export class MediaProxy {
   private server?: Server
   private origin = ''
+  private readonly offlineSession = randomBytes(24).toString('hex')
+
+  /** 只允许下载已由本机代理注册的媒体。 */
+  ownsMedia(raw: string) {
+    const url = new URL(raw)
+    const token = /^\/asset\/([a-f0-9]{48})$/.exec(url.pathname)?.[1]
+    return url.origin === this.origin && token && this.capabilities.get(token)?.kind === 'media'
+  }
+
+  /** 离线文件使用本次启动的临时地址，不把本机路径交给页面。 */
+  offlineUrl(key: string) { return this.origin + '/offline/' + this.offlineSession + '/' + key + '.mp4' }
+
+  private async serveOffline(key: string, head: boolean, range: string | undefined, client: ServerResponse) {
+    const file = join(this.options.offlineDir!, key + '.mp4')
+    const { size } = await stat(file)
+    const match = range?.match(/^bytes=(\d*)-(\d*)$/)
+    const suffix = match?.[1] === ''
+    const start = suffix ? Math.max(0, size - Number(match?.[2])) : Number(match?.[1] ?? 0)
+    const end = match?.[2] && !suffix ? Math.min(size - 1, Number(match[2])) : size - 1
+    if (start > end || (range && !match)) {
+      client.writeHead(416, { 'Content-Range': 'bytes */' + size }).end()
+      return
+    }
+    client.writeHead(match ? 206 : 200, {
+      'Content-Type': 'video/mp4', 'Accept-Ranges': 'bytes', 'Content-Length': end - start + 1, 'Cache-Control': 'no-store',
+      ...(match && { 'Content-Range': 'bytes ' + start + '-' + end + '/' + size }),
+    })
+    if (head) { client.end(); return }
+    await pipeline(createReadStream(file, { start, end }), client)
+  }
   private readonly capabilities = new Map<string, Capability>()
   private readonly byTarget = new Map<string, string>()
   private readonly ruleIds = new WeakMap<SourceRules, number>()
@@ -181,6 +215,14 @@ export class MediaProxy {
       if (!['GET', 'HEAD'].includes(request.method ?? '')) { response.writeHead(405).end(); return }
       const expectedHost = new URL(this.origin).host
       if (request.headers.host !== expectedHost) { response.writeHead(403).end(); return }
+      const offline = /^\/offline\/([a-f0-9]{48})\/([a-f0-9]{32})\.mp4$/.exec(request.url ?? '')
+      if (this.options.offlineDir && offline?.[1] === this.offlineSession) {
+        void this.serveOffline(offline[2], request.method === 'HEAD', request.headers.range, response).catch(() => {
+          if (!response.headersSent) response.writeHead(404)
+          response.end()
+        })
+        return
+      }
       const match = /^\/asset\/([a-f0-9]{48})(?:\?([^#]*))?$/.exec(request.url ?? '')
       const cap = match ? this.capabilities.get(match[1]!) : undefined
       const query = match?.[2]

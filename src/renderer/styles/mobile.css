@@ -42,6 +42,7 @@
     --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
     /* The host provides system bars in dp. Keep their physical size at any initial scale. */
     --native-top: calc(var(--android-sat, 0px) / var(--viewport-scale, 1));
+    --native-status-top: calc(var(--android-status-top, 0px) / var(--viewport-scale, 1));
     --native-bottom: calc(var(--android-sab, 0px) / var(--viewport-scale, 1));
     --native-left: calc(var(--android-sal, 0px) / var(--viewport-scale, 1));
     --native-right: calc(var(--android-sar, 0px) / var(--viewport-scale, 1));
@@ -234,6 +235,11 @@
 
   .app[data-mobile][data-form-factor='phone'] .grid {
     gap: var(--sp-5) var(--gap);
+  }
+
+  /* 播放入口与更新、未看两种计数需要比普通海报更宽的列。 */
+  .app[data-mobile][data-form-factor='phone'] .collection-grid {
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 136px), 1fr));
   }
 
   .app[data-mobile][data-form-factor='phone'] .section__head {
@@ -1717,6 +1723,26 @@
 }
 
 @layer pages {
+  .app[data-mobile] :is(.collection-filters button, .collection-edit button, .collection-edit input, .collection-edit summary) {
+    min-height: var(--control-md);
+  }
+  .app[data-mobile] .collection-edit summary { padding-block: var(--sp-3); }
+  .app[data-mobile] .collection-edit { margin-bottom: 0; }
+  .app[data-mobile] .collection-filters {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding-block: var(--sp-1);
+  }
+  .app[data-mobile] .collection-filters button {
+    flex: none;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    padding-inline: var(--sp-2);
+  }
+  .app[data-mobile] .collection-filters button:focus-visible { outline-offset: -2px; }
+
   :root[data-mobile][data-form-factor='tablet'] :is(.route-settings__viewport, .cloud-drives__credential-viewport) {
     grid-template-rows: minmax(0, 1fr);
     padding: max(16px, var(--sat)) max(16px, var(--sar)) max(16px, var(--sab), var(--android-ime, 0px) + 12px) max(16px, var(--sal));
@@ -2382,11 +2408,15 @@
   }
 
   .app[data-mobile][data-form-factor='phone'] .mobile-watch__player {
-    --sat: 0px;
     position: relative;
     width: 100%;
     aspect-ratio: 16 / 9;
     background: #000;
+  }
+
+  /* 内嵌时外层已避开状态栏。全屏时视频铺满窗口，只有控件使用安全区。 */
+  .app[data-mobile][data-form-factor='phone'] .mobile-watch:not([data-fullscreen-view]) .mobile-watch__player {
+    --sat: 0px;
   }
 
   .app[data-mobile][data-form-factor='phone'] .mobile-watch[data-fullscreen-view] .mobile-watch__stage {
@@ -3009,8 +3039,12 @@
       margin-inline: calc(var(--play-width) + 68px) 68px;
     }
 
+    .app[data-mobile][data-platform='android'][data-form-factor='phone'] .mobile-watch[data-fullscreen][data-fullscreen-view] .player[data-embedded]:not([data-mini]) .seek {
+      --seek-track-top: 20px;
+    }
+
     .app[data-mobile][data-platform='android'][data-form-factor='phone'] .mobile-watch[data-fullscreen][data-fullscreen-view] .player[data-embedded]:not([data-mini]) .seek__track {
-      top: 20px;
+      top: var(--seek-track-top);
     }
 
     .app[data-mobile][data-platform='android'][data-form-factor='phone'] .mobile-watch[data-fullscreen][data-fullscreen-view] .player[data-embedded]:not([data-mini]) .seek__thumb {
@@ -3567,10 +3601,24 @@
     color: var(--c-text-2);
   }
 
+  .app[data-mobile] .player__gesture .seek__image {
+    position: absolute;
+    bottom: 48px;
+    left: calc(50% - 64px);
+    width: 128px;
+  }
+
   .app[data-mobile] .player__gesture[data-speed] {
     top: calc(60px + var(--sat));
     bottom: auto;
     height: 36px;
+  }
+
+  @media (orientation: landscape) {
+    /* 跟随控制栏时，系统回报可见高度会晚几帧。只给原生横屏的控件预留位置。 */
+    .app[data-mobile][data-platform='android'] .player[data-status-bar='controls'] {
+      --sat: max(env(safe-area-inset-top, 0px), var(--native-top), var(--native-status-top));
+    }
   }
 
   .app[data-mobile] .player__top {
@@ -3862,8 +3910,22 @@
   }
 
   .app[data-mobile] .seek__track {
-    top: 14px;
+    top: var(--seek-track-top);
     height: 4px;
+  }
+
+  .app[data-mobile] .seek {
+    --seek-track-top: 14px;
+  }
+
+  .app[data-mobile] .seek__tip {
+    --preview-half: 72px;
+    bottom: calc(100% + 4px);
+  }
+
+  .app[data-mobile] .player[data-mini] .seek__tip {
+    --preview-half: 64px;
+    bottom: 100%;
   }
 
   .app[data-mobile] .seek__thumb {
@@ -4176,8 +4238,12 @@
   }
 
   .app[data-mobile] .player[data-mini] .seek__track {
-    top: 13.5px;
+    top: var(--seek-track-top);
     height: 3px;
+  }
+
+  .app[data-mobile] .player[data-mini] .seek {
+    --seek-track-top: 13.5px;
   }
 
   .app[data-mobile] .player[data-mini] .seek__thumb {
@@ -4420,7 +4486,7 @@
   }
 
   .app[data-mobile][data-platform='android'] .mobile-watch .player:not([data-mini]) .player__top {
-    background: linear-gradient(rgb(0 0 0 / 0.76), transparent);
+    background: linear-gradient(rgb(0 0 0 / 0.56) var(--sat), transparent);
   }
 
   .app[data-mobile][data-platform='android'] .mobile-watch .player:not([data-mini]) .player__bottom {
@@ -4430,6 +4496,11 @@
   .app[data-mobile][data-form-factor='phone'] .player[data-embedded]:not([data-mini]) .player__top {
     height: calc(50px + var(--sat));
     padding: var(--sat) max(var(--sp-4), var(--sar)) 0 max(var(--sp-3), var(--sal));
+  }
+
+  /* 让滚动提示避开上方按钮、刘海和横屏时的侧边导航键。 */
+  .app[data-mobile][data-form-factor='phone'] .player[data-embedded]:not([data-mini]) .player__source-notice {
+    inset: clamp(calc(52px + var(--sat)), 16%, 104px) var(--sar) auto var(--sal);
   }
 
   .app[data-mobile][data-form-factor='phone'] .player[data-embedded]:not([data-mini]) .player__bottom {
@@ -4442,8 +4513,12 @@
   }
 
   .app[data-mobile][data-form-factor='phone'] .player[data-embedded]:not([data-mini]) .seek__track {
-    top: 12px;
+    top: var(--seek-track-top);
     height: 4px;
+  }
+
+  .app[data-mobile][data-form-factor='phone'] .player[data-embedded]:not([data-mini]) .seek {
+    --seek-track-top: 12px;
   }
 
   .app[data-mobile][data-form-factor='phone'] .player[data-embedded]:not([data-mini]) .seek__thumb {
@@ -4500,8 +4575,12 @@
       margin-inline: calc(var(--play-width) + 68px) 68px;
     }
 
+    .app[data-mobile][data-form-factor='phone'] .player[data-embedded]:not([data-mini]) .seek {
+      --seek-track-top: 20px;
+    }
+
     .app[data-mobile][data-form-factor='phone'] .player[data-embedded]:not([data-mini]) .seek__track {
-      top: 20px;
+      top: var(--seek-track-top);
     }
 
     .app[data-mobile][data-form-factor='phone'] .player[data-embedded]:not([data-mini]) .seek__thumb {
@@ -4577,8 +4656,6 @@
   }
 
   .app[data-mobile][data-form-factor='phone'] .danmu-pop[data-embedded][data-fullscreen] {
-    /* Portaled to .app, so the stale Android status-bar inset must be cleared here too. */
-    --sat: 0px;
     position: fixed;
     top: 0;
     right: 0;
@@ -4587,7 +4664,7 @@
     z-index: var(--z-popover);
     width: min(360px, 54vw);
     max-height: none;
-    padding: var(--sp-3) max(var(--sp-4), var(--sar)) max(22px, calc(var(--sab) + 14px)) var(--sp-4);
+    padding: calc(var(--sat) + var(--sp-3)) max(var(--sp-4), var(--sar)) max(22px, calc(var(--sab) + 14px)) var(--sp-4);
     background: rgb(var(--ink-rgb) / 0.94);
     border: none;
     border-left: 1px solid var(--c-line-2);

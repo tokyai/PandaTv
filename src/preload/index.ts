@@ -18,6 +18,14 @@ const bridge: PandaBridge = {
     change: action => call('live.change', action),
     tune: (source, channel, line, start) => call('live.tune', source, channel, line, start),
   },
+  offline: {
+    list: () => call('offline.list'), save: (title, url) => call('offline.save', title, url),
+    savePosition: (key, position) => call('offline.savePosition', key, position),
+    settings: () => call('offline.settings'), configure: settings => call('offline.configure', settings),
+    enqueue: items => call('offline.enqueue', items), retry: key => call('offline.retry', key),
+    remove: key => call('offline.remove', key), cancel: key => call('offline.cancel', key),
+  },
+  pairing: { fingerprint: () => call('history.pairId'), replace: code => call('history.replacePair', code) },
   syncHistory: () => call('history.sync'),
   routes: {
     get: () => call('routes.get'),
@@ -55,14 +63,14 @@ const bridge: PandaBridge = {
     titleHints: q => call('data.titleHints', q),
     playback: (id, episode, quality, key) => call('data.playback', id, episode, quality, key),
     retryPlayback: (id, episode, quality, failure) => call('data.retryPlayback', id, episode, quality, failure),
-    availability: (id, preferredEpisode, key, userRetry) => call('data.availability', id, preferredEpisode, key, userRetry),
+    availability: (id, preferredEpisode, key, userRetry, mode) => call('data.availability', id, preferredEpisode, key, userRetry, mode),
     sources: (id, episode, key) => call('data.sources', id, episode, key),
     playbackRules: () => call('playback.rules'),
     prepareSwitch: (id, episode, options) => call('playback.prepareSwitch', id, episode, options),
     acceptSwitch: (id, episode, selectionId, key) => call('playback.acceptSwitch', id, episode, selectionId, key),
     confirmPlayback: (id, episode, line, key) => call('playback.confirm', id, episode, line, key),
     playbackFrom: (id, episode, source, quality) => call('data.playbackFrom', id, episode, source, quality),
-    align: input => call('playback.align', input),
+    align: (input, attempt) => call('playback.align', input, attempt),
     onHome: callback => subscribe('panda:home', callback),
     onCatalogueUpdate: callback => subscribe('panda:catalogue', callback)
   },
@@ -79,7 +87,7 @@ const bridge: PandaBridge = {
     get: () => call('user.get'), dispatch: action => call('user.dispatch', action), subscribe: callback => subscribe('panda:user', callback),
     recovery: () => call('user.recovery'), recover: restoreBackup => call('user.recover', restoreBackup), exportRecovery: () => call('user.exportRecovery')
   },
-  window: { minimize: () => call('window.minimize'), maximize: () => call('window.maximize'), close: () => call('window.close'), fullscreen: value => call('window.fullscreen', value), getState: () => call('window.state'), subscribe: callback => subscribe('panda:window', callback) },
+  window: { setMini: enabled => call('window.mini', enabled), setOnTop: enabled => call('window.onTop', enabled), minimize: () => call('window.minimize'), maximize: () => call('window.maximize'), close: () => call('window.close'), fullscreen: value => call('window.fullscreen', value), getState: () => call('window.state'), subscribe: callback => subscribe('panda:window', callback) },
   app: {
     platform: desktopPlatform,
     info: () => call('app.info'), checkUpdate: () => call('app.checkUpdate'), downloadUpdate: route => call('app.downloadUpdate', route),

@@ -7,6 +7,8 @@ final class WebShellViewController: UIViewController, WKNavigationDelegate, WKUI
   private var bootErrorButton: UIButton?
   private var lastRecovery: TimeInterval?
   private var isFullscreen = false
+  private var showsStatus = false
+  private var showsNavigation = false
   private let configureWebView: (WKWebViewConfiguration) -> Void
 
   init(configureWebView: @escaping (WKWebViewConfiguration) -> Void = { _ in }) {
@@ -32,11 +34,11 @@ final class WebShellViewController: UIViewController, WKNavigationDelegate, WKUI
   }
 
   override var prefersStatusBarHidden: Bool {
-    isFullscreen
+    isFullscreen && !showsStatus
   }
 
   override var prefersHomeIndicatorAutoHidden: Bool {
-    isFullscreen
+    isFullscreen && !showsNavigation
   }
 
   override func viewDidLoad() {
@@ -136,6 +138,12 @@ final class WebShellViewController: UIViewController, WKNavigationDelegate, WKUI
       if let id = event.payload["id"] as? String, UUID(uuidString: id) != nil {
         webView?.evaluateJavaScript("window.__pandaHistory && window.__pandaHistory('\(id)')")
       }
+    case "presentation":
+      // 由当前播放器的控制栏状态更新系统栏，保持现有旋转方向。
+      showsStatus = event.payload["status"] as? Bool ?? false
+      showsNavigation = event.payload["navigation"] as? Bool ?? false
+      setNeedsStatusBarAppearanceUpdate()
+      setNeedsUpdateOfHomeIndicatorAutoHidden()
     case "fullscreen":
       setFullscreen((event.payload["enabled"] as? Bool) ?? false)
 
@@ -259,6 +267,9 @@ final class WebShellViewController: UIViewController, WKNavigationDelegate, WKUI
 
   func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
     guard webView === self.webView else { return }
+    // 页面被系统终止时无法发送最后一次控制栏状态，恢复默认的全屏行为。
+    showsStatus = false
+    showsNavigation = false
     setFullscreen(false)
     let now = ProcessInfo.processInfo.systemUptime
     if let lastRecovery, now - lastRecovery < 60 {

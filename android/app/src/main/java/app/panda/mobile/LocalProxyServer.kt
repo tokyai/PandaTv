@@ -15,6 +15,8 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.brotli.dec.BrotliInputStream
 import android.annotation.SuppressLint
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
@@ -57,6 +59,7 @@ class LocalProxyServer(
     private val rotatePlayerInPage: Boolean = false,
     private val animatePlayerRotation: Boolean = false,
     private val tablet: Boolean = false,
+    private val supportsPip: Boolean = false,
 ) {
     private val tvBox by lazy { context?.let { app.panda.tv.tvbox.TvBoxNativeHost(it, { port }, onCloudLogin = { scope, provider, specs ->
         onNativeAction?.invoke(NativeAction("cloud-login", gson.toJsonTree(mapOf("scope" to scope, "provider" to provider.id,
@@ -82,6 +85,7 @@ class LocalProxyServer(
     }
 
     private val playlistLock = Any()
+    private val offlineLock = Any()
     private val playlists = object : LinkedHashMap<String, String>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 32
     }
@@ -279,6 +283,11 @@ class LocalProxyServer(
                     }
                     handleSegmentProxy(req, output)
                 }
+                req.path == "/__panda/offline-status" && req.method == "GET" -> {
+                    if (!isAuthorizedHeader(req)) return writeResponse(output, 401, emptyMap(), ByteArray(0))
+                    writeJson(output, 200, offlineStatus(req.query["sizes"] == "1"))
+                }
+                req.path.startsWith("/__panda/offline/") -> handleOffline(req, output)
                 req.path.startsWith("/__panda/storage/") -> {
                     if (!isAuthorizedHeader(req)) {
                         writeResponse(output, 401, mapOf("Content-Type" to "text/plain"), "Unauthorized".toByteArray())
@@ -376,6 +385,7 @@ class LocalProxyServer(
         } ?: 0L
         if (mediaOnly && (declaredLength != 0L || (method != "GET" && method != "HEAD"))) return null
         if (declaredLength > MAX_HTTP_BODY_BYTES) throw HttpReadException(413)
+        if (target.startsWith("/__panda/offline/") && declaredLength > OFFLINE_BLOCK) throw HttpReadException(413)
         val contentLength = declaredLength.toInt()
         val body = ByteArray(contentLength)
         var readTotal = 0
@@ -418,6 +428,7 @@ class LocalProxyServer(
             addProperty("tablet", tablet)
             addProperty("rotatePlayerInPage", rotatePlayerInPage)
             addProperty("animatePlayerRotation", animatePlayerRotation)
+            addProperty("supportsPip", supportsPip)
             addProperty("version", appVersion)
             addProperty("arch", arch)
             addProperty("origin", origin)
@@ -833,6 +844,75 @@ class LocalProxyServer(
         throw IOException("Too many upstream redirects")
     }
 
+    // 只检查当前默认网络。无网络、蜂窝混合传输或系统未确认的网络都不允许仅 Wi-Fi 下载。
+    private fun offlineStatus(includeSizes: Boolean): JsonObject {
+        val result = JsonObject()
+        result.addProperty("freeBytes", storageRoot.usableSpace)
+        // 仅首次恢复中断任务时核对分块大小，切网检查不扫描目录。
+        if (includeSizes) {
+            val sizes = JsonObject()
+            for (file in File(storageRoot, "offline").listFiles().orEmpty()) {
+                if (OFFLINE_NAME.matches(file.name)) sizes.addProperty(file.nameWithoutExtension, file.length())
+            }
+            result.add("sizes", sizes)
+        }
+        result.addProperty("wifi", false)
+        val manager = context?.getSystemService(ConnectivityManager::class.java) ?: return result
+        val network = manager.activeNetwork ?: return result
+        val capabilities = manager.getNetworkCapabilities(network) ?: return result
+        val wifi = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+            !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        result.addProperty("wifi", wifi)
+        return result
+    }
+
+    // 播放器不能自定义请求头，读文件使用会话路径，写入和删除还要验证请求头。
+    private fun handleOffline(req: HttpReq, output: OutputStream) {
+        val prefix = "/__panda/offline/$sessionKey/"
+        val name = req.path.removePrefix(prefix)
+        if (!req.path.startsWith(prefix)) return writeResponse(output, 401, emptyMap(), ByteArray(0))
+        if (!OFFLINE_NAME.matches(name)) return writeResponse(output, 400, emptyMap(), ByteArray(0))
+        val file = File(File(storageRoot, "offline"), name)
+        try {
+            if (req.method == "GET" || req.method == "HEAD") return serveOffline(req, file, output)
+            if (!isAuthorizedHeader(req)) return writeResponse(output, 401, emptyMap(), ByteArray(0))
+            val status = synchronized(offlineLock) { changeOffline(req, file) }
+            writeResponse(output, status, emptyMap(), ByteArray(0))
+        } catch (_: IOException) {
+            writeResponse(output, 500, emptyMap(), ByteArray(0))
+        }
+    }
+
+    // 串行追加和删除，取消后不能留下尚未写完的分块。
+    private fun changeOffline(req: HttpReq, file: File): Int {
+        if (req.method == "DELETE") return if (!file.exists() || file.delete()) 204 else 500
+        if (req.method != "PUT") return 405
+        if (req.body.isEmpty()) return 400
+        if (file.length() + req.body.size > 2L * 1024 * 1024 * 1024) return 413
+        file.parentFile?.mkdirs()
+        FileOutputStream(file, true).use { it.write(req.body) } // use 在异常时也会关闭文件。
+        return 204
+    }
+
+    // 直接定位到请求起点，拖动长视频时不扫描前面的字节。
+    private fun serveOffline(req: HttpReq, file: File, output: OutputStream) {
+        if (!file.isFile) return writeResponse(output, 404, emptyMap(), ByteArray(0))
+        val total = file.length()
+        val range = req.headers["range"]
+        val slice = offlineRange(range, total)
+            ?: return writeResponse(output, 416, mapOf("Content-Range" to "bytes */$total"), ByteArray(0))
+        val headers = mutableMapOf("Content-Type" to "video/mp4", "Accept-Ranges" to "bytes", "Cache-Control" to "no-store")
+        if (range != null) headers["Content-Range"] = "bytes ${slice.first}-${slice.last}/$total"
+        val status = if (range == null) 200 else 206
+        val length = slice.last - slice.first + 1
+        if (req.method == "HEAD") return writeResponseHeaders(output, status, headers, length)
+        file.inputStream().use { stream ->
+            stream.channel.position(slice.first)
+            writeStreamingResponse(output, status, headers, length, stream, 0L)
+        }
+    }
+
     private fun handleStorage(req: HttpReq, output: OutputStream) {
         val key = urlDecode(req.path.removePrefix("/__panda/storage/"))
         if (!isValidStorageKey(key)) {
@@ -989,7 +1069,7 @@ class LocalProxyServer(
 
     private fun corsHeaders(): Map<String, String> = mapOf(
         "Access-Control-Allow-Origin" to "*",
-        "Access-Control-Allow-Methods" to "GET, POST, PUT, OPTIONS",
+        "Access-Control-Allow-Methods" to "GET, HEAD, POST, PUT, DELETE, OPTIONS",
         "Access-Control-Allow-Headers" to "Content-Type, X-Panda-Token, Range",
     )
 
@@ -1050,6 +1130,16 @@ class LocalProxyServer(
         private val SINGLE_RANGE = Regex("bytes=(\\d*)-(\\d*)", RegexOption.IGNORE_CASE)
         private val CONTENT_RANGE = Regex("bytes (\\d+)-(\\d+)/(\\d+|\\*)", RegexOption.IGNORE_CASE)
         private data class PartialContent(val length: Long, val total: Long?)
+        private const val OFFLINE_BLOCK = 512 * 1024
+        private val OFFLINE_NAME = Regex("[0-9a-f]{32}\\.mp4")
+
+        // 离线文件长度已知，无 Range 时读整个文件，非法或越界区间统一返回 416。
+        private fun offlineRange(header: String?, total: Long): LongRange? {
+            if (total <= 0) return null
+            if (header == null) return 0L until total
+            val range = boundedRange(header, total) ?: return null
+            return if (range.isEmpty()) null else range
+        }
 
         private fun partialContent(header: String?): PartialContent? {
             val (first, last, size) = CONTENT_RANGE.matchEntire(header ?: return null)?.destructured ?: return null

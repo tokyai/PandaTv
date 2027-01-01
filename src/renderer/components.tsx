@@ -13,6 +13,7 @@ import { episodePath, useBackHandler } from './router'
 import { extra } from '../copy.extra'
 import { isMobilePlatform } from './device'
 import { catalogueHint } from './player-model'
+import { collectionCatalogue, observeCollection } from './library'
 
 export const dataAttr = (on: unknown) => on ? '' : undefined
 
@@ -168,10 +169,20 @@ export function FavoriteButton({ item, compact = false }: { item: MediaItem; com
   const notify = useNotify()
   const [pending, setPending] = useState(false)
   const on = state.favorites.includes(id)
+  const saved = state.collections?.[id]
+  const { episodes, episodeNumbers, episodeKeys } = item
+  // 详情页已拿到片源目录时顺带更新收藏，列表页无需逐部请求。
+  useEffect(() => {
+    if (!on) return
+    const current = collectionCatalogue({ episodes, episodeNumbers, episodeKeys })
+    if (!current) return
+    const value = observeCollection(saved, current)
+    if (value) void dispatch({ type: 'collection', id, value }).catch(error => notify(errorText(error)))
+  }, [on, id, saved, episodes, episodeNumbers, episodeKeys, dispatch, notify])
   async function change() {
     setPending(true)
     try {
-      const next = await dispatch({ type: 'favorite', id, catalogue: catalogueHint(item) })
+      const next = await dispatch({ type: 'favorite', id, baseline: collectionCatalogue(item), catalogue: catalogueHint(item) })
       notify(next.favorites.includes(id) ? t.toast.favorited : t.toast.unfavorited)
     }
     catch (error) { notify(errorText(error)) }
@@ -258,17 +269,21 @@ export function Tabs({ items, value, onChange, variant = '' }: { items: readonly
   </div>
 }
 
-export function SelectMenu<T extends string | number>({ items, value, onChange, children, className = 'select', label, side = 'bottom', align = 'end', disabled, portalContainer }: {
-  items: { value: T; label: string }[]; value: T; onChange: (value: T) => void; children: ReactNode; className?: string; label?: string; side?: 'top' | 'bottom'; align?: 'start' | 'center' | 'end'; disabled?: boolean; portalContainer?: HTMLElement | null
+export function SelectMenu<T extends string | number>({ items, value, onChange, children, className = 'select', label, side = 'bottom', align = 'end', disabled, portalContainer, onOpenChange }: {
+  items: { value: T; label: string }[]; value: T; onChange: (value: T) => void; children: ReactNode; className?: string; label?: string; side?: 'top' | 'bottom'; align?: 'start' | 'center' | 'end'; disabled?: boolean; portalContainer?: HTMLElement | null; onOpenChange?(open: boolean): void
 }) {
   const [open, setOpen] = useState(false)
-  useBackHandler(open, () => setOpen(false))
+  const changeOpen = (next: boolean) => {
+    setOpen(next)
+    onOpenChange?.(next)
+  }
+  useBackHandler(open, () => changeOpen(false))
   // Keep the native control for WebViews without pointer events.
   if (typeof PointerEvent === 'undefined') {
     const selected = items.findIndex(item => item.value === value)
     return <label className={className} style={{ position: 'relative' }}>
       {children}
-      <select aria-label={label} disabled={disabled} value={selected} onChange={event => {
+      <select aria-label={label} disabled={disabled} value={selected} onFocus={() => onOpenChange?.(true)} onChange={event => {
         const item = items[Number(event.currentTarget.value)]
         if (item) onChange(item.value)
       }} style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: '100%', opacity: 0 }}>
@@ -277,7 +292,7 @@ export function SelectMenu<T extends string | number>({ items, value, onChange, 
       </select>
     </label>
   }
-  return <Menu.Root open={open} onOpenChange={setOpen}>
+  return <Menu.Root open={open} onOpenChange={changeOpen}>
     <Menu.Trigger className={className} aria-label={label} disabled={disabled}>{children}</Menu.Trigger>
     <Menu.Portal container={portalContainer ?? undefined}><Menu.Positioner className="layer-popover" side={side} align={align} sideOffset={POPUP_OFFSET_PX} collisionPadding={POPUP_OFFSET_PX}>
       <Menu.Popup className="menu">
@@ -337,12 +352,18 @@ export function EpisodeRangeBar({ ranges, activeFrom, onSelect }: {
 }
 
 export function EpisodeCells({ item, current, from = 1, to = item.episodes ?? 1, onSelect }: { item: MediaItem; current?: number; from?: number; to?: number; onSelect?: (episode: number, key?: string) => void }) {
+  const { state: user } = useUser()
+  const played = new Map<string | number, boolean>()
+  for (const row of user.episodeHistory ?? []) {
+    if (row.id === item.id) played.set(row.episodeKey ?? row.episode, row.duration > 0 && row.position >= row.duration)
+  }
   return playableEpisodes(item, from, to).map(number => {
     const state = episodeState(number, current)
     const episodeKey = item.episodeKeys?.[number - 1]
     const path = episodePath(item.id, number, episodeKey)
+    const finished = played.get(episodeKey ?? number)
     return <a className={item.episodeTitles?.length ? 'eplist__item' : 'ep'} href={`#${path}`} key={number} aria-label={episodeLabel(item, number)} aria-current={state === 'current' ? 'true' : undefined}
-      data-current={dataAttr(state === 'current')} data-watched={dataAttr(state === 'watched')} onClick={event => {
+      data-current={dataAttr(state === 'current')} data-watched={dataAttr(finished === true)} data-started={dataAttr(finished === false)} onClick={event => {
         if (onSelect) { event.preventDefault(); onSelect(number, episodeKey) }
       }}>
       {item.episodeTitles?.length ? <><span className="eplist__num">{episodeLabel(item, number)}</span><span className="eplist__title">{item.episodeTitles[number - 1]}</span></> : number}

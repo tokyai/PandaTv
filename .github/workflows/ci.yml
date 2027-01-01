@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      test-packages:
+        description: Build only Windows x64, test-signed ARM32/ARM64 APKs and an unsigned iPhone/iPad IPA (ignores all other inputs)
+        type: boolean
+        default: false
       run-desktop:
         description: Build and verify Windows, Linux, and macOS desktop packages
         type: boolean
@@ -51,7 +55,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Keep the test build separate from the caller that forwards release signing secrets.
+  test-packages:
+    if: github.event_name == 'workflow_dispatch' && inputs.test-packages
+    uses: ./.github/workflows/build.yml
+    with:
+      test-packages: true
+      run-desktop: true
+      run-tv: false
+      run-android: true
+      run-ios: true
+      test-profile: release
+      ios-test-mode: unit
+      signed-tv: false
+      signed-android: false
+
   changes:
+    if: ${{ !inputs.test-packages }}
     name: Detect changed targets
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -112,7 +132,10 @@ jobs:
 
   build:
     needs: changes
-    if: needs.changes.outputs.desktop == 'true' || needs.changes.outputs.tv == 'true' || needs.changes.outputs.android == 'true' || needs.changes.outputs.ios == 'true'
+    if: >-
+      ${{ !inputs.test-packages &&
+          (needs.changes.outputs.desktop == 'true' || needs.changes.outputs.tv == 'true' ||
+           needs.changes.outputs.android == 'true' || needs.changes.outputs.ios == 'true') }}
     uses: ./.github/workflows/build.yml
     with:
       run-desktop: ${{ needs.changes.outputs.desktop == 'true' }}

@@ -1,6 +1,10 @@
 import type { PandaBridge } from '../shared/api'
 import { historyExchange, type SyncResult } from '../shared/lan-history'
+import { historyPairing } from '../shared/paired-history'
+import { storageRead, storageWrite } from './native-bridge'
 import type { NativeHostConfig } from './native-bridge'
+
+export const pairing = historyPairing(() => storageRead('history-pair'), value => storageWrite('history-pair', value))
 
 declare global {
   interface Window { __pandaHistory?: (id: string) => void }
@@ -9,7 +13,7 @@ declare global {
 // The native listener only moves frames. The WebView remains the sole writer of
 // user-state, so a progress save and a remote merge use the same serialized queue.
 export function mobileHistorySync(cfg: NativeHostConfig, user: PandaBridge['user'], cachedListing?: (id: string) => Promise<unknown>) {
-  const exchange = historyExchange(user.get, user.dispatch, cachedListing)
+  const exchange = historyExchange(user.get, user.dispatch, cachedListing, pairing.read)
   const call = async (action: string, fields: { id?: string; data?: string } = {}) => {
     const controller = new AbortController()
     const timeout = setTimeout(() => controller.abort(), action === 'sync' ? 45_000 : 8000)
@@ -26,9 +30,12 @@ export function mobileHistorySync(cfg: NativeHostConfig, user: PandaBridge['user
 
   window.__pandaHistory = async id => {
     if (!/^[a-f0-9-]{36}$/i.test(id)) return
+    const session = pending
     try {
       const { data } = await call('read', { id })
+      if (!active || session !== pending) throw new Error('SYNC_DISABLED')
       const result = await exchange(data ?? undefined)
+      if (!active || session !== pending) throw new Error('SYNC_DISABLED')
       await call('reply', { id, data: result })
     } catch { await call('reply', { id }).catch(() => {}) }
   }
@@ -53,7 +60,7 @@ export function mobileHistorySync(cfg: NativeHostConfig, user: PandaBridge['user
   }
   const refresh = () => { void update().catch(() => {}) }
   const change = (state: Awaited<ReturnType<typeof user.get>>) => {
-    enabled = !!state.settings.lanHistory
+    enabled = !!state.settings.lanHistory && !state.settings.privateMode
     refresh()
   }
   user.subscribe(change)

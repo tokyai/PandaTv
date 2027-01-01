@@ -176,6 +176,15 @@ class LanHistoryTest {
         assertEquals(newer.first(), cold.get().history.first())
         assertEquals(older.last().copy(catalogue = null), cold.get().history.last())
         assertEquals(older.last(), server.get().history.last())
+        // 封装后的报文仍须放进同一个传输帧，不能为节省空间丢掉观看进度。
+        val paired = server.exchangeHistory(null, paired = true)
+        assertTrue(paired.toByteArray().size <= 3 * 1024 * 1024 * 3 / 4 - 256)
+        val pairedDevice = device("paired.json", emptyList())
+        pairedDevice.exchangeHistory(paired, paired = true)
+        assertEquals(4000, pairedDevice.get().history.size)
+        pairedDevice.dispatch(StateAction.PurgeHistory)
+        assertTrue(UserStore(temp.root.resolve("paired.json")).get().history.isEmpty())
+        assertTrue(UserStore(temp.root.resolve("paired.json.bak")).get().history.isEmpty())
     }
 
     @Test fun delayedLocalSaveCannotReplaceANewerSyncedEpisode() {

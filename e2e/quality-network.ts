@@ -45,6 +45,7 @@ export async function qualityNetwork() {
   const state = {
     updateBody: undefined as Buffer | undefined,
     metadataOffline: false, metadataDelayMs: 0, searchUnavailable: false, sources: { a: 'json', b: 'normal', c: 'normal' } as Record<Source, Behaviour>,
+    languageTracks: false, damagedSegments: [] as string[],
     holdPlayback: false, shortPlaylist: '', segmentDelayMs: 0, extendedCatalogue: '', emptyCatalogue: false, chapters: false, masterWithAudio: false,
     episodeNumbers: undefined as number[] | undefined, totalEpisodes: 3, undecodableSources: 0,
     damagedSegment: undefined as { file: string; persistent: boolean; source?: Source; hits: number } | undefined,
@@ -271,13 +272,44 @@ export async function qualityNetwork() {
           '#EXT-X-MEDIA-SEQUENCE:' + start, ...segments].join('\n') + '\n')
         return
       }
+      if (state.languageTracks && /^\/sub-(en|zh)\.m3u8$/.test(url.pathname)) {
+        res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' })
+        res.end('#EXTM3U\n#EXT-X-TARGETDURATION:120\n#EXTINF:120,\n' + url.pathname.replace('.m3u8', '.vtt') + '\n#EXT-X-ENDLIST\n')
+        return
+      }
+      if (state.languageTracks && /^\/sub-(en|zh)\.vtt$/.test(url.pathname)) {
+        res.writeHead(200, { 'content-type': 'text/vtt' })
+        res.end('WEBVTT\n\n00:00:00.000 --> 00:01:50.000\n' + url.pathname.slice(5, 7) + '\n\n')
+        return
+      }
       if (/episode-\d+\.m3u8$/.test(url.pathname)) {
-        const body = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=854x480\n480/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1600000,RESOLUTION=1280x720\n720/index.m3u8\n' + (source === 'c' ? '#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080\n1080/index.m3u8\n' : '')
-        // Declaring the multiplexed audio group keeps the master in the real proxy.
-        const playlist = state.masterWithAudio ? body
-          .replace('#EXTM3U', '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="mix",NAME="Main",DEFAULT=YES,AUTOSELECT=YES')
-          .replaceAll('#EXT-X-STREAM-INF:', '#EXT-X-STREAM-INF:AUDIO="mix",') : body
-        res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' }); res.end(playlist); return
+        let body = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=854x480\n480/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1600000,RESOLUTION=1280x720\n720/index.m3u8\n' + (source === 'c' ? '#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080\n1080/index.m3u8\n' : '')
+        if (state.languageTracks) {
+          const reversed = url.pathname.includes('episode-2') !== (source === 'b')
+          const languages = reversed ? ['en', 'zh'] : ['zh', 'en']
+          const tracks = []
+          for (const language of languages) {
+            const name = language === 'zh' ? '中文' : '英文'
+            const attributes = `NAME="${name}",LANGUAGE="${language}",AUTOSELECT=YES,DEFAULT=${language === 'zh' ? 'YES' : 'NO'}`
+            const alternate = language === 'en' ? ',URI="audio-en.m3u8"' : ''
+            tracks.push(`#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",${attributes}${alternate}`)
+            tracks.push(`#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="text",${attributes},URI="sub-${language}.m3u8"`)
+          }
+          body = body.replace('#EXTM3U', '#EXTM3U\n' + tracks.join('\n'))
+          body = body.replaceAll('#EXT-X-STREAM-INF:', '#EXT-X-STREAM-INF:AUDIO="audio",SUBTITLES="text",')
+        } else if (state.masterWithAudio) {
+          // Declaring the multiplexed audio group keeps the master in the real proxy.
+          body = body
+            .replace('#EXTM3U', '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="mix",NAME="Main",DEFAULT=YES,AUTOSELECT=YES')
+            .replaceAll('#EXT-X-STREAM-INF:', '#EXT-X-STREAM-INF:AUDIO="mix",')
+        }
+        res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' }); res.end(body); return
+      }
+      if (state.languageTracks && url.pathname === '/audio-en.m3u8') {
+        const playlist = readFileSync(join(media, '480/index.m3u8'), 'utf8')
+        res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' })
+        res.end(playlist.replaceAll('segment-', '480/segment-'))
+        return
       }
       const relative = url.pathname.endsWith('.mp4') ? `${quality}/playback.mp4` : url.pathname.replace(/^\//, '')
       // These sources pass the 16 KiB file-head probe, but the decoder receives nothing it
@@ -301,14 +333,19 @@ export async function qualityNetwork() {
       const damage = state.damagedSegment
       // A decoder reset can fetch a fragment more than once. Keep a persistent
       // fault on the original line without corrupting the replacement stream.
-      if (damage && relative.endsWith('/' + damage.file) &&
-          (!damage.hits || (damage.persistent && damage.source === source))) {
+      const damageLine = damage && relative.endsWith('/' + damage.file) &&
+        (!damage.hits || (damage.persistent && damage.source === source))
+      const queued = state.damagedSegments.length > 0 && relative.endsWith('/' + state.damagedSegments[0])
+      if (damageLine || queued) {
         // Keep the TS container readable but make the first keyframe undecodable.
         const keyframe = body.indexOf(Buffer.from([0, 0, 1, 0x65]))
         if (keyframe < 0) throw new Error('Missing fixture keyframe')
         body.fill(0xff, keyframe + 4, keyframe + 12)
-        damage.source = source
-        damage.hits++
+        if (damageLine) {
+          damage.source = source
+          damage.hits++
+        }
+        if (queued) state.damagedSegments.shift()
       }
       if (relative.endsWith('.m3u8')) {
         if (state.chapters) body = Buffer.from(body.toString().replace('#EXTINF:', [

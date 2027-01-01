@@ -1,11 +1,23 @@
-import type { UserState } from '../contract/types'
+import type { CollectionEpisodes, HistoryEntry, UserState } from '../contract/types'
 import { extra } from '../copy.extra'
-import type { PandaBridge } from '../shared/api'
+import type { PandaBridge, StateAction } from '../shared/api'
+import { PlaybackLines } from '../shared/playback-lines'
 import { initialUserState, parseUserState, reduceUser, savedListing } from '../shared/user-state'
 import { storageRead, storageWrite } from './native-bridge'
 
 const primaryKey = 'user-state'
 const backupKey = 'user-state-backup'
+
+function copyEntry(entry: HistoryEntry): HistoryEntry {
+  return entry.catalogue ? { ...entry, catalogue: { ...entry.catalogue } } : { ...entry }
+}
+
+function copyEpisodes(value: CollectionEpisodes): CollectionEpisodes {
+  const copy = { ...value }
+  if (value.episodeNumbers) copy.episodeNumbers = value.episodeNumbers.slice()
+  if (value.episodeKeys) copy.episodeKeys = value.episodeKeys.slice()
+  return copy
+}
 
 // State is validated at the storage boundary and by the reducer. Copy the
 // mutable fields without revalidating and sorting the entire library per reader.
@@ -14,10 +26,25 @@ function snapshot(state: UserState): UserState {
   for (const id of Object.keys(state.favoriteListings)) favoriteListings[id] = { ...state.favoriteListings[id] }
   const settings = { ...state.settings }
   if (settings.danmuBlockWords) settings.danmuBlockWords = settings.danmuBlockWords.slice()
-  return {
+  const result: UserState = {
     favorites: state.favorites.slice(), favoriteListings, settings, searches: state.searches.slice(),
-    history: state.history.map(entry => entry.catalogue ? { ...entry, catalogue: { ...entry.catalogue } } : { ...entry }),
+    history: state.history.map(copyEntry),
   }
+  if (state.episodeHistory) result.episodeHistory = state.episodeHistory.map(copyEntry)
+  if (state.chapterPresets) {
+    result.chapterPresets = {}
+    for (const [key, preset] of Object.entries(state.chapterPresets)) result.chapterPresets[key] = { ...preset }
+  }
+  if (state.collections) {
+    result.collections = {}
+    for (const [id, info] of Object.entries(state.collections)) {
+      const copy = { ...info }
+      if (info.baseline) copy.baseline = copyEpisodes(info.baseline)
+      if (info.latest) copy.latest = copyEpisodes(info.latest)
+      result.collections[id] = copy
+    }
+  }
+  return result
 }
 
 export function mobileUserStore() {
@@ -27,6 +54,17 @@ export function mobileUserStore() {
   let archiveId = 0
   let queue: Promise<unknown> = Promise.resolve()
   const listeners = new Set<(state: UserState) => void>()
+  const playbackLines = new PlaybackLines(queueLines)
+
+  function queueLines(id: string) {
+    return run(async () => {
+      const current = await load()
+      if (!playbackLines.resume(id)) return
+      const encoded = playbackLines.encode(current)
+      await storageWrite(primaryKey, encoded)
+      saved = encoded
+    })
+  }
 
   function run<T>(action: () => Promise<T>): Promise<T> {
     const result = queue.then(action)
@@ -39,7 +77,11 @@ export function mobileUserStore() {
     try { saved = await storageRead(primaryKey) }
     catch { throw new Error(extra.stateCorrupt) }
     corrupt = undefined
-    try { return state = saved === null ? initialUserState() : parseUserState(saved) }
+    try {
+      state = saved === null ? initialUserState() : parseUserState(saved)
+      playbackLines.load(state, saved)
+      return state
+    }
     catch {
       corrupt = saved ?? undefined
       throw new Error(extra.stateCorrupt)
@@ -53,8 +95,8 @@ export function mobileUserStore() {
     } catch { return undefined }
   }
 
-  async function persist(next: UserState, beforeWrite: (encoded: string) => Promise<void>): Promise<UserState> {
-    const encoded = JSON.stringify(next)
+  async function persist(next: UserState, beforeWrite: (encoded: string) => Promise<void>, action?: StateAction): Promise<UserState> {
+    const encoded = playbackLines.encode(next)
     try {
       await beforeWrite(encoded)
       await storageWrite(primaryKey, encoded)
@@ -62,6 +104,8 @@ export function mobileUserStore() {
     saved = encoded
     corrupt = undefined
     state = next
+    if (action) playbackLines.update(next, action)
+    else playbackLines.load(next, encoded)
     for (const listener of listeners) {
       try { listener(snapshot(next)) }
       catch (error) { console.error('User state subscriber failed', error) }
@@ -74,7 +118,9 @@ export function mobileUserStore() {
     dispatch: action => run(async () => {
       const next = reduceUser(await load(), action)
       if (state === next) return snapshot(next)
-      return persist(next, encoded => storageWrite(backupKey, saved ?? encoded))
+      // 先覆盖恢复备份，再提交主文件，任一步失败都不会报告清除成功。
+      const previous = action.type === 'history:purge' ? null : saved
+      return persist(next, encoded => storageWrite(backupKey, previous ?? encoded), action)
     }),
     subscribe: listener => {
       listeners.add(listener)
@@ -94,5 +140,5 @@ export function mobileUserStore() {
     const value = savedListing(await load(), id)
     return value && { ...value }
   })
-  return { user, listing }
+  return { ...user, user, listing, playbackLines }
 }

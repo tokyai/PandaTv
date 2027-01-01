@@ -1,7 +1,7 @@
 // 展示规则：数据怎么变成界面上的字。全部是纯函数，直接用，不要自己再写一份。
 // 返回 null 的意思是「这一项不显示」：不要渲染空元素，更不要补「暂无」。
 
-import { EPISODE_RANGE_SIZE, FINISHED_RATIO, SKIP_EDGE_SECONDS, UPNEXT_SECONDS } from './constants'
+import { EPISODE_RANGE_SIZE, SKIP_EDGE_SECONDS, UPNEXT_SECONDS } from './constants'
 import { fmt, t } from './copy'
 import type { HistoryEntry, MediaItem, Playback, Settings } from './types'
 
@@ -109,8 +109,8 @@ export const avatarText = (name: string): string => [...name][0] ?? ''
 
 // ───────────────────────── 进度与历史 ─────────────────────────
 
-/** 看完了：进度超过 95% */
-export const isFinished = (h: Progress): boolean => h.duration > 0 && h.position / h.duration > FINISHED_RATIO
+/** 只有到达结尾才算看完，拖动到片尾附近仍能续播。 */
+export const isFinished = (h: Progress): boolean => h.duration > 0 && h.position >= h.duration
 
 /** 「继续观看」里出现的条目：历史里还没看完的 */
 export const continuing = (history: readonly HistoryEntry[]): HistoryEntry[] => history.filter((h) => !isFinished(h))
@@ -149,7 +149,7 @@ export function historyRecord(id: string, episode: number, position: number, dur
   const following = typeof next === 'boolean' ? (next ? episode + 1 : undefined) : next
   const record = following !== undefined && isFinished({ position, duration })
     ? { id, episode: following, position: 0, duration: 0 }
-    : { id, episode, position: Math.floor(position), duration }
+    : { id, episode, position: position >= duration ? duration : Math.floor(position), duration }
   const episodeKey = keys?.[record.episode - 1]
   return episodeKey ? { ...record, episodeKey } : record
 }

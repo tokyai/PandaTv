@@ -289,6 +289,12 @@ async function checkFullscreen(page: Page, orientations: Orientations, videoFram
       Math.abs(bounds.width - innerWidth) < 1 && Math.abs(bounds.height - innerHeight) < 1
   }, inPage)).toBe(true)
   await checkOrientation('fullscreen', landscape)
+  if (!inPage) {
+    // CDP taps bypass Android's status bar. Check the entire touch target in WebView coordinates.
+    await expect.poll(() => page.evaluate(checkStatusBarClearance), {
+      message: 'Fullscreen buttons must clear the visible status bar without moving the video',
+    }).toBe(true)
+  }
   await recordFrames('enterFullscreen')
   await tap('.player__lock')
   await expect.poll(() => target('.player__lock-shield')).toBeTruthy()
@@ -321,6 +327,18 @@ async function checkFullscreen(page: Page, orientations: Orientations, videoFram
     shell('input', 'keyevent', 'KEYCODE_BACK')
     await checkDock()
   }
+}
+
+function checkStatusBarClearance() {
+  const top = parseFloat(document.documentElement.style.getPropertyValue('--android-sat'))
+  const video = document.querySelector('.mobile-watch video')?.getBoundingClientRect()
+  const buttons = document.querySelectorAll('.player__top button')
+  if (!(top > 0) || !video || !buttons.length) return false
+  const scale = window.visualViewport?.scale ?? 1
+  for (const button of buttons) {
+    if (button.getBoundingClientRect().top * scale < top - 0.5) return false
+  }
+  return Math.abs(video.top) < 1 && Math.abs(video.height - innerHeight) < 1
 }
 
 async function checkWebView(info: TestInfo, check: (page: Page) => Promise<void>) {
